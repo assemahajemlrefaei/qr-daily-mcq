@@ -1,0 +1,38 @@
+import { NextRequest, NextResponse } from "next/server";
+
+import { ADMIN_COOKIE_NAME, isAuthorizedAdminCookie } from "@/lib/admin";
+import { getTodayDailySetAdminState, overrideTodayDailySet } from "@/lib/store";
+
+function isAuthorized(request: NextRequest) {
+  const cookieValue = request.cookies.get(ADMIN_COOKIE_NAME)?.value;
+  return isAuthorizedAdminCookie(cookieValue);
+}
+
+export function GET(request: NextRequest) {
+  if (!isAuthorized(request)) {
+    return NextResponse.json({ error: "Unauthorized." }, { status: 401 });
+  }
+
+  return NextResponse.json(getTodayDailySetAdminState());
+}
+
+export async function PUT(request: NextRequest) {
+  if (!isAuthorized(request)) {
+    return NextResponse.json({ error: "Unauthorized." }, { status: 401 });
+  }
+
+  const body = (await request.json().catch(() => null)) as { questionIds?: number[] } | null;
+
+  if (!body?.questionIds || !Array.isArray(body.questionIds)) {
+    return NextResponse.json({ error: "questionIds must be an array." }, { status: 400 });
+  }
+
+  try {
+    return NextResponse.json(overrideTodayDailySet(body.questionIds.map((value) => Number(value))));
+  } catch (error) {
+    return NextResponse.json(
+      { error: error instanceof Error ? error.message : "Unable to update today's set." },
+      { status: 400 }
+    );
+  }
+}
