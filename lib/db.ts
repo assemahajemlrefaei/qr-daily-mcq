@@ -1,18 +1,117 @@
-import fs from "node:fs";
-import path from "node:path";
+import { createClient, type Client, type InArgs, type ResultSet, type Transaction } from "@libsql/client";
 
-import Database from "better-sqlite3";
-
-import { insertQuestions } from "@/lib/questions";
+import { normalizeQuestionInput } from "@/lib/questions";
 import { defaultQuickFacts } from "@/lib/quick-facts";
 import { sampleQuestions } from "@/lib/sample-questions";
 
 declare global {
-  var __qrMcqDb__: Database.Database | undefined;
+  var __qrMcqDbClient__: Client | undefined;
+  var __qrMcqDbReady__: Promise<Client> | undefined;
 }
 
-function initializeDatabase(database: Database.Database) {
-  database.exec(`
+export type DbExecutor = Pick<Client, "execute" | "batch" | "executeMultiple"> | Transaction;
+
+function getRequiredEnv(name: string) {
+  const value = process.env[name]?.trim();
+
+  if (!value) {
+    throw new Error(`${name} is required for the database connection.`);
+  }
+
+  return value;
+}
+
+function buildClient() {
+  return createClient({
+    url: getRequiredEnv("TURSO_DATABASE_URL"),
+    authToken: process.env.TURSO_AUTH_TOKEN?.trim() || undefined,
+    intMode: "number",
+    readYourWrites: true
+  });
+}
+
+function mapResultRows<T>(result: ResultSet) {
+  return result.rows.map((row) => {
+    const mapped: Record<string, unknown> = {};
+
+    result.columns.forEach((column, index) => {
+      mapped[column] = row[index];
+    });
+
+    return mapped as T;
+  });
+}
+
+export async function queryAll<T>(executor: DbExecutor, sql: string, args?: InArgs) {
+  const result =
+    args === undefined ? await executor.execute(sql) : await executor.execute({ sql, args });
+  return mapResultRows<T>(result);
+}
+
+export async function queryOne<T>(executor: DbExecutor, sql: string, args?: InArgs) {
+  const rows = await queryAll<T>(executor, sql, args);
+  return rows[0] ?? null;
+}
+
+export async function executeStatement(executor: DbExecutor, sql: string, args?: InArgs) {
+  return args === undefined ? executor.execute(sql) : executor.execute({ sql, args });
+}
+
+async function seedQuestionPool(client: Client) {
+  const questions = sampleQuestions.map(normalizeQuestionInput);
+  const createdAt = new Date().toISOString();
+
+  const statements = questions.map((question, index) => ({
+    sql: `
+      INSERT INTO question_pool (
+        sequence_number,
+        prompt,
+        options_json,
+        correct_option_index,
+        explanation,
+        wrong_reasons_json,
+        teaching_pearl,
+        core_takeaway,
+        references_text,
+        is_active,
+        created_at,
+        updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+    `,
+    args: [
+      index + 1,
+      question.prompt,
+      JSON.stringify(question.options),
+      question.correctOptionIndex,
+      question.explanation,
+      JSON.stringify(question.wrongReasons),
+      question.teachingPearl,
+      question.coreTakeaway,
+      question.referencesText ?? null,
+      createdAt,
+      createdAt
+    ]
+  }));
+
+  if (statements.length > 0) {
+    await client.batch(statements, "write");
+  }
+}
+
+async function seedQuickFacts(client: Client) {
+  const createdAt = new Date().toISOString();
+  const statements = defaultQuickFacts.map((quickFact) => ({
+    sql: "INSERT INTO quick_facts (title, fact, created_at, updated_at) VALUES (?, ?, ?, ?)",
+    args: [quickFact.title, quickFact.fact, createdAt, createdAt]
+  }));
+
+  if (statements.length > 0) {
+    await client.batch(statements, "write");
+  }
+}
+
+async function initializeDatabase(client: Client) {
+  await client.executeMultiple(`
     CREATE TABLE IF NOT EXISTS question_pool (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       sequence_number INTEGER NOT NULL UNIQUE,
@@ -25,7 +124,8 @@ function initializeDatabase(database: Database.Database) {
       core_takeaway TEXT NOT NULL,
       references_text TEXT,
       is_active INTEGER NOT NULL DEFAULT 1,
-      created_at TEXT NOT NULL
+      created_at TEXT NOT NULL,
+      updated_at TEXT
     );
 
     CREATE TABLE IF NOT EXISTS daily_sets (
@@ -40,9 +140,7 @@ function initializeDatabase(database: Database.Database) {
       question_id INTEGER NOT NULL,
       position INTEGER NOT NULL,
       UNIQUE(daily_set_id, position),
-      UNIQUE(daily_set_id, question_id),
-      FOREIGN KEY (daily_set_id) REFERENCES daily_sets(id),
-      FOREIGN KEY (question_id) REFERENCES question_pool(id)
+      UNIQUE(daily_set_id, question_id)
     );
 
     CREATE TABLE IF NOT EXISTS daily_sessions (
@@ -55,8 +153,7 @@ function initializeDatabase(database: Database.Database) {
       score INTEGER NOT NULL DEFAULT 0,
       feedback_emoji TEXT,
       last_seen_at TEXT NOT NULL,
-      PRIMARY KEY (session_id, set_date),
-      FOREIGN KEY (daily_set_id) REFERENCES daily_sets(id)
+      PRIMARY KEY (session_id, set_date)
     );
 
     CREATE TABLE IF NOT EXISTS session_answers (
@@ -68,8 +165,7 @@ function initializeDatabase(database: Database.Database) {
       selected_option_index INTEGER NOT NULL,
       is_correct INTEGER NOT NULL,
       answered_at TEXT NOT NULL,
-      UNIQUE(session_id, set_date, question_id),
-      FOREIGN KEY (question_id) REFERENCES question_pool(id)
+      UNIQUE(session_id, set_date, question_id)
     );
 
     CREATE TABLE IF NOT EXISTS analytics_events (
@@ -90,77 +186,78 @@ function initializeDatabase(database: Database.Database) {
       updated_at TEXT
     );
 
+    CREATE INDEX IF NOT EXISTS idx_question_pool_active_sequence ON question_pool(is_active, sequence_number);
     CREATE INDEX IF NOT EXISTS idx_daily_set_questions_question_id ON daily_set_questions(question_id);
     CREATE INDEX IF NOT EXISTS idx_session_answers_question_id ON session_answers(question_id);
     CREATE INDEX IF NOT EXISTS idx_analytics_events_type_date ON analytics_events(event_type, set_date);
   `);
 
-  const columns = database
-    .prepare("PRAGMA table_info(question_pool)")
-    .all() as Array<{ name: string }>;
+  const columns = await queryAll<{ name: string }>(client, "PRAGMA table_info(question_pool)");
   const columnNames = new Set(columns.map((column) => column.name));
 
   if (!columnNames.has("references_text")) {
-    database.exec("ALTER TABLE question_pool ADD COLUMN references_text TEXT");
+    await client.execute("ALTER TABLE question_pool ADD COLUMN references_text TEXT");
   }
 
   if (!columnNames.has("is_active")) {
-    database.exec("ALTER TABLE question_pool ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1");
+    await client.execute("ALTER TABLE question_pool ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1");
   }
 
   if (!columnNames.has("updated_at")) {
-    database.exec("ALTER TABLE question_pool ADD COLUMN updated_at TEXT");
-    database.exec("UPDATE question_pool SET updated_at = created_at WHERE updated_at IS NULL");
+    await client.execute("ALTER TABLE question_pool ADD COLUMN updated_at TEXT");
+    await client.execute("UPDATE question_pool SET updated_at = created_at WHERE updated_at IS NULL");
   }
 
-  database.exec("CREATE INDEX IF NOT EXISTS idx_question_pool_active_sequence ON question_pool(is_active, sequence_number)");
+  const questionCountRow = await queryOne<{ value: number }>(
+    client,
+    "SELECT COUNT(*) AS value FROM question_pool"
+  );
 
-  const questionCount =
-    (database.prepare("SELECT COUNT(*) AS value FROM question_pool").get() as { value: number }).value ?? 0;
-
-  if (questionCount === 0) {
-    try {
-      insertQuestions(database, sampleQuestions);
-    } catch (error) {
-      const message = error instanceof Error ? error.message : "";
-      if (!message.includes("question_pool.sequence_number")) {
-        throw error;
-      }
-    }
+  if ((Number(questionCountRow?.value ?? 0) || 0) === 0) {
+    await seedQuestionPool(client);
   }
 
-  const quickFactCount =
-    (database.prepare("SELECT COUNT(*) AS value FROM quick_facts").get() as { value: number }).value ?? 0;
+  const quickFactCountRow = await queryOne<{ value: number }>(
+    client,
+    "SELECT COUNT(*) AS value FROM quick_facts"
+  );
 
-  if (quickFactCount === 0) {
-    const insertQuickFact = database.prepare(
-      "INSERT INTO quick_facts (title, fact, created_at, updated_at) VALUES (?, ?, ?, ?)"
-    );
-    const seedQuickFacts = database.transaction(() => {
-      const now = new Date().toISOString();
-
-      defaultQuickFacts.forEach((quickFact) => {
-        insertQuickFact.run(quickFact.title, quickFact.fact, now, now);
-      });
-    });
-
-    seedQuickFacts();
+  if ((Number(quickFactCountRow?.value ?? 0) || 0) === 0) {
+    await seedQuickFacts(client);
   }
 }
 
-export function getDb() {
-  if (global.__qrMcqDb__) {
-    return global.__qrMcqDb__;
+export async function getDb() {
+  if (global.__qrMcqDbClient__) {
+    return global.__qrMcqDbClient__;
   }
 
-  const dbPath = path.join(process.cwd(), "data", "app.db");
-  fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+  if (!global.__qrMcqDbReady__) {
+    global.__qrMcqDbReady__ = (async () => {
+      const client = buildClient();
+      await initializeDatabase(client);
+      global.__qrMcqDbClient__ = client;
+      return client;
+    })();
+  }
 
-  const database = new Database(dbPath);
-  database.pragma("journal_mode = WAL");
-  initializeDatabase(database);
+  return global.__qrMcqDbReady__;
+}
 
-  global.__qrMcqDb__ = database;
+export async function withWriteTransaction<T>(fn: (transaction: Transaction) => Promise<T>) {
+  const db = await getDb();
+  const transaction = await db.transaction("write");
 
-  return database;
+  try {
+    const result = await fn(transaction);
+    await transaction.commit();
+    return result;
+  } catch (error) {
+    if (!transaction.closed) {
+      await transaction.rollback().catch(() => undefined);
+    }
+    throw error;
+  } finally {
+    transaction.close();
+  }
 }

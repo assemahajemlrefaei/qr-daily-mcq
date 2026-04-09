@@ -12,7 +12,7 @@ export async function POST(request: NextRequest) {
   }
 
   try {
-    return NextResponse.json(saveFeedback(sessionId, emoji));
+    return NextResponse.json(await saveFeedback(sessionId, emoji));
   } catch (error) {
     return NextResponse.json(
       { error: error instanceof Error ? error.message : "Unable to save feedback." },

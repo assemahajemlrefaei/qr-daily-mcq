@@ -16,7 +16,7 @@ export async function POST(request: NextRequest) {
   }
 
   try {
-    return NextResponse.json(submitAnswer(sessionId, body.selectedOptionIndex));
+    return NextResponse.json(await submitAnswer(sessionId, body.selectedOptionIndex));
   } catch (error) {
     return NextResponse.json(
       { error: error instanceof Error ? error.message : "Unable to submit answer." },

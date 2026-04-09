@@ -8,12 +8,12 @@ function isAuthorized(request: NextRequest) {
   return isAuthorizedAdminCookie(cookieValue);
 }
 
-export function GET(request: NextRequest) {
+export async function GET(request: NextRequest) {
   if (!isAuthorized(request)) {
     return NextResponse.json({ error: "Unauthorized." }, { status: 401 });
   }
 
-  return NextResponse.json(getTodayDailySetAdminState());
+  return NextResponse.json(await getTodayDailySetAdminState());
 }
 
 export async function PUT(request: NextRequest) {
@@ -28,7 +28,7 @@ export async function PUT(request: NextRequest) {
   }
 
   try {
-    return NextResponse.json(overrideTodayDailySet(body.questionIds.map((value) => Number(value))));
+    return NextResponse.json(await overrideTodayDailySet(body.questionIds.map((value) => Number(value))));
   } catch (error) {
     return NextResponse.json(
       { error: error instanceof Error ? error.message : "Unable to update today's set." },

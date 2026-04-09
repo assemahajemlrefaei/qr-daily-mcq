@@ -8,12 +8,12 @@ function isAuthorized(request: NextRequest) {
   return isAuthorizedAdminCookie(cookieValue);
 }
 
-export function GET(request: NextRequest) {
+export async function GET(request: NextRequest) {
   if (!isAuthorized(request)) {
     return NextResponse.json({ error: "Unauthorized." }, { status: 401 });
   }
 
-  return NextResponse.json({ questions: getAdminQuestions() });
+  return NextResponse.json({ questions: await getAdminQuestions() });
 }
 
 export async function POST(request: NextRequest) {
@@ -28,7 +28,7 @@ export async function POST(request: NextRequest) {
   }
 
   try {
-    return NextResponse.json(uploadQuestions(body.questions));
+    return NextResponse.json(await uploadQuestions(body.questions));
   } catch (error) {
     return NextResponse.json(
       { error: error instanceof Error ? error.message : "Unable to upload questions." },

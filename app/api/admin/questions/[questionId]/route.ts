@@ -45,7 +45,7 @@ export async function PATCH(
         return NextResponse.json({ error: "archived must be a boolean." }, { status: 400 });
       }
 
-      return NextResponse.json(setQuestionArchived(id, body.archived));
+      return NextResponse.json(await setQuestionArchived(id, body.archived));
     }
 
     if (body?.action === "edit") {
@@ -53,7 +53,7 @@ export async function PATCH(
         return NextResponse.json({ error: "question payload is required." }, { status: 400 });
       }
 
-      return NextResponse.json(updateQuestion(id, body.question));
+      return NextResponse.json(await updateQuestion(id, body.question));
     }
 
     return NextResponse.json({ error: "Unsupported action." }, { status: 400 });
@@ -77,7 +77,7 @@ export async function DELETE(
 
   try {
     const { questionId } = await context.params;
-    return NextResponse.json(deleteQuestion(parseQuestionId(questionId)));
+    return NextResponse.json(await deleteQuestion(parseQuestionId(questionId)));
   } catch (error) {
     return NextResponse.json(
       { error: error instanceof Error ? error.message : "Unable to delete question." },

@@ -1,5 +1,5 @@
-import { getDb } from "@/lib/db";
-import { insertQuestions, normalizeQuestionInput, parseStoredQuestion } from "@/lib/questions";
+import { executeStatement, getDb, queryAll, queryOne, type DbExecutor, withWriteTransaction } from "@/lib/db";
+import { normalizeQuestionInput, parseStoredQuestion } from "@/lib/questions";
 import { pickQuickFact } from "@/lib/quick-facts";
 import { getTodayAvailability } from "@/lib/time";
 import type {
@@ -59,8 +59,6 @@ type AdminQuestionRow = QuestionRecord & {
   answer_count: number;
 };
 
-type DatedDailySetRow = DailySetRow;
-
 type QuickFactRow = {
   id: number;
   title: string;
@@ -74,8 +72,6 @@ type DailySetQuestionSummary = {
   sequenceNumber: number;
   prompt: string;
 };
-
-const db = getDb();
 
 const questionSelectFields = `
   q.id,
@@ -101,16 +97,6 @@ function requireText(value: unknown, field: string) {
   return value.trim();
 }
 
-function mapQuickFactRow(row: QuickFactRow): QuickFact {
-  return {
-    id: row.id,
-    title: row.title,
-    fact: row.fact,
-    createdAt: row.created_at,
-    updatedAt: row.updated_at
-  };
-}
-
 function normalizeQuickFactInput(rawQuickFact: unknown): QuickFactInput {
   if (!rawQuickFact || typeof rawQuickFact !== "object") {
     throw new Error("Quick fact must be an object.");
@@ -124,20 +110,14 @@ function normalizeQuickFactInput(rawQuickFact: unknown): QuickFactInput {
   };
 }
 
-function recordEvent(eventType: string, setDate: string, sessionId?: string, questionId?: number, payload?: unknown) {
-  db.prepare(
-    `
-      INSERT INTO analytics_events (event_type, set_date, session_id, question_id, payload_json, created_at)
-      VALUES (?, ?, ?, ?, ?, ?)
-    `
-  ).run(
-    eventType,
-    setDate,
-    sessionId ?? null,
-    questionId ?? null,
-    payload ? JSON.stringify(payload) : null,
-    new Date().toISOString()
-  );
+function mapQuickFactRow(row: QuickFactRow): QuickFact {
+  return {
+    id: row.id,
+    title: row.title,
+    fact: row.fact,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at
+  };
 }
 
 function serializeActiveQuestion(question: StoredQuestion): ActiveQuestion {
@@ -190,62 +170,91 @@ function buildCompletedReviews(session: SessionState, questions: StoredQuestion[
     .filter((review): review is QuestionReview => Boolean(review));
 }
 
-function getDailySet(dateKey: string) {
-  return (db.prepare("SELECT id, set_date FROM daily_sets WHERE set_date = ?").get(dateKey) as DailySetRow | undefined) ?? null;
+async function recordEvent(
+  eventType: string,
+  setDate: string,
+  sessionId?: string,
+  questionId?: number,
+  payload?: unknown,
+  executor?: DbExecutor
+) {
+  const db = executor ?? (await getDb());
+
+  await executeStatement(
+    db,
+    `
+      INSERT INTO analytics_events (event_type, set_date, session_id, question_id, payload_json, created_at)
+      VALUES (?, ?, ?, ?, ?, ?)
+    `,
+    [
+      eventType,
+      setDate,
+      sessionId ?? null,
+      questionId ?? null,
+      payload ? JSON.stringify(payload) : null,
+      new Date().toISOString()
+    ]
+  );
 }
 
-function getQuestionsForSet(dateKey: string) {
-  const rows = db
-    .prepare(
-      `
-        SELECT
-          ${questionSelectFields},
-          dsq.position
-        FROM daily_sets ds
-        INNER JOIN daily_set_questions dsq ON dsq.daily_set_id = ds.id
-        INNER JOIN question_pool q ON q.id = dsq.question_id
-        WHERE ds.set_date = ?
-        ORDER BY dsq.position ASC
-      `
-    )
-    .all(dateKey) as QuestionRecord[];
+async function getDailySet(dateKey: string, executor?: DbExecutor) {
+  const db = executor ?? (await getDb());
+  return (await queryOne<DailySetRow>(db, "SELECT id, set_date FROM daily_sets WHERE set_date = ?", [dateKey])) ?? null;
+}
+
+async function getQuestionsForSet(dateKey: string, executor?: DbExecutor) {
+  const db = executor ?? (await getDb());
+  const rows = await queryAll<QuestionRecord>(
+    db,
+    `
+      SELECT
+        ${questionSelectFields},
+        dsq.position
+      FROM daily_sets ds
+      INNER JOIN daily_set_questions dsq ON dsq.daily_set_id = ds.id
+      INNER JOIN question_pool q ON q.id = dsq.question_id
+      WHERE ds.set_date = ?
+      ORDER BY dsq.position ASC
+    `,
+    [dateKey]
+  );
 
   return rows.map((row) => parseStoredQuestion(row));
 }
 
-function getQuestionById(questionId: number) {
-  const row =
-    (db
-      .prepare(
-        `
-          SELECT
-            ${questionSelectFields}
-          FROM question_pool q
-          WHERE q.id = ?
-        `
-      )
-      .get(questionId) as QuestionRecord | undefined) ?? null;
+async function getQuestionById(questionId: number, executor?: DbExecutor) {
+  const db = executor ?? (await getDb());
+  const row = await queryOne<QuestionRecord>(
+    db,
+    `
+      SELECT
+        ${questionSelectFields}
+      FROM question_pool q
+      WHERE q.id = ?
+    `,
+    [questionId]
+  );
 
   return row ? parseStoredQuestion(row) : null;
 }
 
-function getQuickFactById(quickFactId: number) {
-  const row =
-    (db
-      .prepare(
-        `
-          SELECT id, title, fact, created_at, updated_at
-          FROM quick_facts
-          WHERE id = ?
-        `
-      )
-      .get(quickFactId) as QuickFactRow | undefined) ?? null;
+async function getQuickFactById(quickFactId: number, executor?: DbExecutor) {
+  const db = executor ?? (await getDb());
+  const row = await queryOne<QuickFactRow>(
+    db,
+    `
+      SELECT id, title, fact, created_at, updated_at
+      FROM quick_facts
+      WHERE id = ?
+    `,
+    [quickFactId]
+  );
 
   return row ? mapQuickFactRow(row) : null;
 }
 
-function requireExistingQuickFact(quickFactId: number) {
-  const quickFact = getQuickFactById(quickFactId);
+async function requireExistingQuickFact(quickFactId: number, executor?: DbExecutor) {
+  const quickFact = await getQuickFactById(quickFactId, executor);
 
   if (!quickFact) {
     throw new Error("Quick fact not found.");
@@ -254,94 +263,99 @@ function requireExistingQuickFact(quickFactId: number) {
   return quickFact;
 }
 
-function getAllQuickFacts() {
-  const rows = db
-    .prepare(
-      `
-        SELECT id, title, fact, created_at, updated_at
-        FROM quick_facts
-        ORDER BY created_at ASC, id ASC
-      `
-    )
-    .all() as QuickFactRow[];
+async function getAllQuickFacts(executor?: DbExecutor) {
+  const db = executor ?? (await getDb());
+  const rows = await queryAll<QuickFactRow>(
+    db,
+    `
+      SELECT id, title, fact, created_at, updated_at
+      FROM quick_facts
+      ORDER BY created_at ASC, id ASC
+    `
+  );
 
   return rows.map(mapQuickFactRow);
 }
 
-function getQuickFactForSeed(seed: string) {
-  return pickQuickFact(seed, getAllQuickFacts());
+async function getQuickFactForSeed(seed: string) {
+  return pickQuickFact(seed, await getAllQuickFacts());
 }
 
-function getActiveQuestionsOrdered() {
-  const rows = db
-    .prepare(
-      `
-        SELECT
-          ${questionSelectFields}
-        FROM question_pool q
-        WHERE q.is_active = 1
-        ORDER BY q.sequence_number ASC
-      `
-    )
-    .all() as QuestionRecord[];
+async function getActiveQuestionsOrdered(executor?: DbExecutor) {
+  const db = executor ?? (await getDb());
+  const rows = await queryAll<QuestionRecord>(
+    db,
+    `
+      SELECT
+        ${questionSelectFields}
+      FROM question_pool q
+      WHERE q.is_active = 1
+      ORDER BY q.sequence_number ASC
+    `
+  );
 
   return rows.map((row) => parseStoredQuestion(row));
 }
 
-function getPreviousDailySet(dateKey: string) {
+async function getPreviousDailySet(dateKey: string, executor?: DbExecutor) {
+  const db = executor ?? (await getDb());
   return (
-    (db
-      .prepare("SELECT id, set_date FROM daily_sets WHERE set_date < ? ORDER BY set_date DESC LIMIT 1")
-      .get(dateKey) as DailySetRow | undefined) ?? null
+    (await queryOne<DailySetRow>(
+      db,
+      "SELECT id, set_date FROM daily_sets WHERE set_date < ? ORDER BY set_date DESC LIMIT 1",
+      [dateKey]
+    )) ?? null
   );
 }
 
-function getDailySetsContainingQuestion(questionId: number) {
-  return db
-    .prepare(
-      `
-        SELECT ds.id, ds.set_date
-        FROM daily_sets ds
-        INNER JOIN daily_set_questions dsq ON dsq.daily_set_id = ds.id
-        WHERE dsq.question_id = ?
-        ORDER BY ds.set_date ASC
-      `
-    )
-    .all(questionId) as DatedDailySetRow[];
+async function getDailySetsContainingQuestion(questionId: number, executor?: DbExecutor) {
+  const db = executor ?? (await getDb());
+  return queryAll<DailySetRow>(
+    db,
+    `
+      SELECT ds.id, ds.set_date
+      FROM daily_sets ds
+      INNER JOIN daily_set_questions dsq ON dsq.daily_set_id = ds.id
+      WHERE dsq.question_id = ?
+      ORDER BY ds.set_date ASC
+    `,
+    [questionId]
+  );
 }
 
-function getSetQuestionsById(dailySetId: number) {
-  const rows = db
-    .prepare(
-      `
-        SELECT
-          ${questionSelectFields},
-          dsq.position
-        FROM daily_set_questions dsq
-        INNER JOIN question_pool q ON q.id = dsq.question_id
-        WHERE dsq.daily_set_id = ?
-        ORDER BY dsq.position ASC
-      `
-    )
-    .all(dailySetId) as QuestionRecord[];
+async function getSetQuestionsById(dailySetId: number, executor?: DbExecutor) {
+  const db = executor ?? (await getDb());
+  const rows = await queryAll<QuestionRecord>(
+    db,
+    `
+      SELECT
+        ${questionSelectFields},
+        dsq.position
+      FROM daily_set_questions dsq
+      INNER JOIN question_pool q ON q.id = dsq.question_id
+      WHERE dsq.daily_set_id = ?
+      ORDER BY dsq.position ASC
+    `,
+    [dailySetId]
+  );
 
   return rows.map((row) => parseStoredQuestion(row));
 }
 
-function getExpectedQuestionsForDate(dateKey: string) {
-  const activeQuestions = getActiveQuestionsOrdered();
+async function getExpectedQuestionsForDate(dateKey: string, executor?: DbExecutor) {
+  const activeQuestions = await getActiveQuestionsOrdered(executor);
 
   if (activeQuestions.length < 3) {
     return [];
   }
 
-  const previousDailySet = getPreviousDailySet(dateKey);
+  const previousDailySet = await getPreviousDailySet(dateKey, executor);
 
   if (!previousDailySet) {
     return activeQuestions.slice(0, 3);
   }
 
-  const previousQuestions = getSetQuestionsById(previousDailySet.id);
+  const previousQuestions = await getSetQuestionsById(previousDailySet.id, executor);
   const previousLastSequence = previousQuestions[previousQuestions.length - 1]?.sequenceNumber ?? 0;
   const startIndex = activeQuestions.findIndex((question) => question.sequenceNumber > previousLastSequence);
   const firstIndex = startIndex >= 0 ? startIndex : 0;
@@ -349,160 +363,171 @@ function getExpectedQuestionsForDate(dateKey: string) {
   return Array.from({ length: 3 }, (_, offset) => activeQuestions[(firstIndex + offset) % activeQuestions.length]);
 }
 
-function getNextQuestionsForRotation(dateKey: string) {
-  return getExpectedQuestionsForDate(dateKey);
+async function getNextQuestionsForRotation(dateKey: string, executor?: DbExecutor) {
+  return getExpectedQuestionsForDate(dateKey, executor);
 }
 
-function createDailySet(dateKey: string) {
+async function createDailySet(executor: DbExecutor, dateKey: string) {
   const createdAt = new Date().toISOString();
-  const result = db.prepare("INSERT INTO daily_sets (set_date, created_at) VALUES (?, ?)").run(dateKey, createdAt);
+  const result = await executeStatement(executor, "INSERT INTO daily_sets (set_date, created_at) VALUES (?, ?)", [
+    dateKey,
+    createdAt
+  ]);
 
   return {
-    id: Number(result.lastInsertRowid),
+    id: Number(result.lastInsertRowid ?? 0),
     set_date: dateKey
   } satisfies DailySetRow;
 }
 
-function replaceDailySetQuestions(dailySetId: number, questions: StoredQuestion[]) {
-  const remove = db.prepare("DELETE FROM daily_set_questions WHERE daily_set_id = ?");
-  const insert = db.prepare(
-    "INSERT INTO daily_set_questions (daily_set_id, question_id, position) VALUES (?, ?, ?)"
-  );
+async function replaceDailySetQuestions(executor: DbExecutor, dailySetId: number, questions: StoredQuestion[]) {
+  await executeStatement(executor, "DELETE FROM daily_set_questions WHERE daily_set_id = ?", [dailySetId]);
 
-  remove.run(dailySetId);
-
-  questions.forEach((question, index) => {
-    insert.run(dailySetId, question.id, index + 1);
-  });
+  for (const [index, question] of questions.entries()) {
+    await executeStatement(
+      executor,
+      "INSERT INTO daily_set_questions (daily_set_id, question_id, position) VALUES (?, ?, ?)",
+      [dailySetId, question.id, index + 1]
+    );
+  }
 }
 
-function reconcileSessionsForSet(dailySetId: number, setDate: string) {
-  const setQuestions = getSetQuestionsById(dailySetId);
+async function reconcileSessionsForSet(executor: DbExecutor, dailySetId: number, setDate: string) {
+  const setQuestions = await getSetQuestionsById(dailySetId, executor);
   const totalQuestions = setQuestions.length;
   const positionByQuestionId = new Map(setQuestions.map((question) => [question.id, question.position]));
-  const sessionIds = db
-    .prepare("SELECT session_id FROM daily_sessions WHERE set_date = ?")
-    .all(setDate) as Array<{ session_id: string }>;
-
-  const updateAnswerPosition = db.prepare(
-    `
-      UPDATE session_answers
-      SET question_position = ?
-      WHERE session_id = ? AND set_date = ? AND question_id = ?
-    `
-  );
-  const updateSession = db.prepare(
-    `
-      UPDATE daily_sessions
-      SET current_q_index = ?, score = ?, completed_at = ?
-      WHERE session_id = ? AND set_date = ?
-    `
+  const sessionIds = await queryAll<{ session_id: string }>(
+    executor,
+    "SELECT session_id FROM daily_sessions WHERE set_date = ?",
+    [setDate]
   );
 
-  sessionIds.forEach(({ session_id }) => {
-    const answers = db
-      .prepare(
-        `
-          SELECT question_id, is_correct, answered_at
-          FROM session_answers
-          WHERE session_id = ? AND set_date = ?
-          ORDER BY answered_at ASC
-        `
-      )
-      .all(session_id, setDate) as Array<{ question_id: number; is_correct: number; answered_at: string }>;
+  for (const { session_id } of sessionIds) {
+    const answers = await queryAll<{ question_id: number; is_correct: number; answered_at: string }>(
+      executor,
+      `
+        SELECT question_id, is_correct, answered_at
+        FROM session_answers
+        WHERE session_id = ? AND set_date = ?
+        ORDER BY answered_at ASC
+      `,
+      [session_id, setDate]
+    );
 
-    answers.forEach((answer) => {
+    for (const answer of answers) {
       const nextPosition = positionByQuestionId.get(answer.question_id);
       if (typeof nextPosition === "number") {
-        updateAnswerPosition.run(nextPosition, session_id, setDate, answer.question_id);
+        await executeStatement(
+          executor,
+          `
+            UPDATE session_answers
+            SET question_position = ?
+            WHERE session_id = ? AND set_date = ? AND question_id = ?
+          `,
+          [nextPosition, session_id, setDate, answer.question_id]
+        );
       }
-    });
+    }
 
-    const answerCount = answers.filter((answer) => positionByQuestionId.has(answer.question_id)).length;
-    const score = answers
-      .filter((answer) => positionByQuestionId.has(answer.question_id))
-      .reduce((total, answer) => total + (answer.is_correct ? 1 : 0), 0);
+    const keptAnswers = answers.filter((answer) => positionByQuestionId.has(answer.question_id));
+    const answerCount = keptAnswers.length;
+    const score = keptAnswers.reduce((total, answer) => total + (answer.is_correct ? 1 : 0), 0);
     const currentIndex = Math.min(answerCount, totalQuestions);
-    const existingSession =
-      (db
-        .prepare("SELECT completed_at FROM daily_sessions WHERE session_id = ? AND set_date = ?")
-        .get(session_id, setDate) as { completed_at: string | null } | undefined) ?? null;
-
-    updateSession.run(
-      currentIndex,
-      score,
-      answerCount >= totalQuestions && totalQuestions > 0 ? existingSession?.completed_at ?? new Date().toISOString() : null,
-      session_id,
-      setDate
+    const existingSession = await queryOne<{ completed_at: string | null }>(
+      executor,
+      "SELECT completed_at FROM daily_sessions WHERE session_id = ? AND set_date = ?",
+      [session_id, setDate]
     );
-  });
+
+    await executeStatement(
+      executor,
+      `
+        UPDATE daily_sessions
+        SET current_q_index = ?, score = ?, completed_at = ?
+        WHERE session_id = ? AND set_date = ?
+      `,
+      [
+        currentIndex,
+        score,
+        answerCount >= totalQuestions && totalQuestions > 0
+          ? existingSession?.completed_at ?? new Date().toISOString()
+          : null,
+        session_id,
+        setDate
+      ]
+    );
+  }
 }
 
-function repairDailySet(setDate: string) {
-  const dailySet = getDailySet(setDate);
+async function repairDailySet(setDate: string, executor?: DbExecutor) {
+  if (!executor) {
+    await withWriteTransaction(async (transaction) => {
+      await repairDailySet(setDate, transaction);
+    });
+    return;
+  }
+
+  const dailySet = await getDailySet(setDate, executor);
 
   if (!dailySet) {
     return;
   }
 
-  const expectedQuestions = getExpectedQuestionsForDate(setDate);
-  replaceDailySetQuestions(dailySet.id, expectedQuestions);
-  reconcileSessionsForSet(dailySet.id, setDate);
+  const expectedQuestions = await getExpectedQuestionsForDate(setDate, executor);
+  await replaceDailySetQuestions(executor, dailySet.id, expectedQuestions);
+  await reconcileSessionsForSet(executor, dailySet.id, setDate);
 }
 
-function ensureDailySet(dateKey: string) {
-  const existing = getDailySet(dateKey);
+async function ensureDailySet(dateKey: string) {
+  const existing = await getDailySet(dateKey);
 
   if (existing) {
     return existing;
   }
 
-  const nextQuestions = getNextQuestionsForRotation(dateKey);
+  const nextQuestions = await getNextQuestionsForRotation(dateKey);
 
   if (nextQuestions.length < 3) {
     return null;
   }
 
-  const createSet = db.transaction(() => {
-    const dailySet = createDailySet(dateKey);
-    replaceDailySetQuestions(dailySet.id, nextQuestions);
-  });
-
   try {
-    createSet();
+    return await withWriteTransaction(async (transaction) => {
+      const dailySet = await createDailySet(transaction, dateKey);
+      await replaceDailySetQuestions(transaction, dailySet.id, nextQuestions);
+      return dailySet;
+    });
   } catch {
     return getDailySet(dateKey);
   }
-
-  return getDailySet(dateKey);
 }
 
-function getSession(sessionId: string, dateKey: string): SessionState | null {
-  const row =
-    (db
-      .prepare(
-        `
-          SELECT session_id, set_date, started_at, current_q_index, completed_at, score, feedback_emoji
-          FROM daily_sessions
-          WHERE session_id = ? AND set_date = ?
-        `
-      )
-      .get(sessionId, dateKey) as DailySessionRow | undefined) ?? null;
+async function getSession(sessionId: string, dateKey: string, executor?: DbExecutor): Promise<SessionState | null> {
+  const db = executor ?? (await getDb());
+  const row = await queryOne<DailySessionRow>(
+    db,
+    `
+      SELECT session_id, set_date, started_at, current_q_index, completed_at, score, feedback_emoji
+      FROM daily_sessions
+      WHERE session_id = ? AND set_date = ?
+    `,
+    [sessionId, dateKey]
+  );
 
   if (!row) {
     return null;
   }
 
-  const answers = db
-    .prepare(
-      `
-        SELECT question_id, question_position, selected_option_index, is_correct, answered_at
-        FROM session_answers
-        WHERE session_id = ? AND set_date = ?
-        ORDER BY question_position ASC
-      `
-    )
-    .all(sessionId, dateKey) as SessionAnswerRow[];
+  const answers = await queryAll<SessionAnswerRow>(
+    db,
+    `
+      SELECT question_id, question_position, selected_option_index, is_correct, answered_at
+      FROM session_answers
+      WHERE session_id = ? AND set_date = ?
+      ORDER BY question_position ASC
+    `,
+    [sessionId, dateKey]
+  );
 
   return {
     sessionId: row.session_id,
@@ -524,19 +549,21 @@ function getSession(sessionId: string, dateKey: string): SessionState | null {
   };
 }
 
-function touchSession(sessionId: string, dateKey: string) {
-  db.prepare("UPDATE daily_sessions SET last_seen_at = ? WHERE session_id = ? AND set_date = ?").run(
+async function touchSession(sessionId: string, dateKey: string) {
+  const db = await getDb();
+
+  await executeStatement(db, "UPDATE daily_sessions SET last_seen_at = ? WHERE session_id = ? AND set_date = ?", [
     new Date().toISOString(),
     sessionId,
     dateKey
-  );
+  ]);
 }
 
-function buildState(sessionId: string, trackVisit = false, isAdminVisit = false): AppStateResponse {
+async function buildState(sessionId: string, trackVisit = false, isAdminVisit = false): Promise<AppStateResponse> {
   const availability = getTodayAvailability();
 
   if (trackVisit && !isAdminVisit) {
-    recordEvent("visit", availability.dateKey, sessionId, undefined, {
+    await recordEvent("visit", availability.dateKey, sessionId, undefined, {
       status: availability.isWeekend ? "weekend" : availability.beforeRelease ? "before_release" : "live"
     });
   }
@@ -569,7 +596,7 @@ function buildState(sessionId: string, trackVisit = false, isAdminVisit = false)
     };
   }
 
-  const dailySet = ensureDailySet(availability.dateKey);
+  const dailySet = await ensureDailySet(availability.dateKey);
 
   if (!dailySet) {
     return {
@@ -585,7 +612,8 @@ function buildState(sessionId: string, trackVisit = false, isAdminVisit = false)
     };
   }
 
-  const questions = getQuestionsForSet(availability.dateKey);
+  const questions = await getQuestionsForSet(availability.dateKey);
+
   if (questions.length < 3) {
     return {
       dateKey: availability.dateKey,
@@ -599,7 +627,8 @@ function buildState(sessionId: string, trackVisit = false, isAdminVisit = false)
       reviewQuestions: null
     };
   }
-  const session = getSession(sessionId, availability.dateKey);
+
+  const session = await getSession(sessionId, availability.dateKey);
 
   if (!session) {
     return {
@@ -615,7 +644,7 @@ function buildState(sessionId: string, trackVisit = false, isAdminVisit = false)
     };
   }
 
-  touchSession(sessionId, availability.dateKey);
+  await touchSession(sessionId, availability.dateKey);
 
   if (session.completedAt) {
     return {
@@ -626,7 +655,7 @@ function buildState(sessionId: string, trackVisit = false, isAdminVisit = false)
       currentPosition: null,
       session,
       currentQuestion: null,
-      quickFact: getQuickFactForSeed(`${availability.dateKey}-${session.score}`),
+      quickFact: await getQuickFactForSeed(`${availability.dateKey}-${session.score}`),
       reviewQuestions: buildCompletedReviews(session, questions)
     };
   }
@@ -657,8 +686,8 @@ function mapAdminQuestion(row: AdminQuestionRow): AdminQuestion {
   };
 }
 
-function requireExistingQuestion(questionId: number) {
-  const question = getQuestionById(questionId);
+async function requireExistingQuestion(questionId: number, executor?: DbExecutor) {
+  const question = await getQuestionById(questionId, executor);
 
   if (!question) {
     throw new Error("Question not found.");
@@ -667,26 +696,28 @@ function requireExistingQuestion(questionId: number) {
   return question;
 }
 
-export function getAppState(sessionId: string, trackVisit = false, isAdminVisit = false) {
+export async function getAppState(sessionId: string, trackVisit = false, isAdminVisit = false) {
   return buildState(sessionId, trackVisit, isAdminVisit);
 }
 
-export function startSession(sessionId: string) {
-  const state = buildState(sessionId, false);
+export async function startSession(sessionId: string) {
+  const state = await buildState(sessionId, false);
 
   if (state.status !== "ready") {
     return state;
   }
 
-  const dailySet = getDailySet(state.dateKey);
+  const dailySet = await getDailySet(state.dateKey);
 
   if (!dailySet) {
     return state;
   }
 
   const now = new Date().toISOString();
+  const db = await getDb();
 
-  db.prepare(
+  await executeStatement(
+    db,
     `
       INSERT OR IGNORE INTO daily_sessions (
         session_id,
@@ -697,22 +728,23 @@ export function startSession(sessionId: string) {
         score,
         last_seen_at
       ) VALUES (?, ?, ?, ?, 0, 0, ?)
-    `
-  ).run(sessionId, state.dateKey, dailySet.id, now, now);
+    `,
+    [sessionId, state.dateKey, dailySet.id, now, now]
+  );
 
-  recordEvent("session_started", state.dateKey, sessionId, undefined, { dailySetId: dailySet.id });
+  await recordEvent("session_started", state.dateKey, sessionId, undefined, { dailySetId: dailySet.id });
 
   return buildState(sessionId, false);
 }
 
-export function submitAnswer(sessionId: string, selectedOptionIndex: number) {
-  const state = buildState(sessionId, false);
+export async function submitAnswer(sessionId: string, selectedOptionIndex: number) {
+  const state = await buildState(sessionId, false);
 
   if (state.status !== "in_progress" || !state.session || !state.currentQuestion) {
     throw new Error("There is no active question to answer right now.");
   }
 
-  const questions = getQuestionsForSet(state.dateKey);
+  const questions = await getQuestionsForSet(state.dateKey);
   const currentQuestion = questions[state.session.currentQIndex];
 
   if (!currentQuestion) {
@@ -727,16 +759,16 @@ export function submitAnswer(sessionId: string, selectedOptionIndex: number) {
     throw new Error("Selected option must match one of the available answers.");
   }
 
-  const existingAnswer =
-    (db
-      .prepare(
-        `
-          SELECT selected_option_index
-          FROM session_answers
-          WHERE session_id = ? AND set_date = ? AND question_id = ?
-        `
-      )
-      .get(sessionId, state.dateKey, currentQuestion.id) as { selected_option_index: number } | undefined) ?? null;
+  const db = await getDb();
+  const existingAnswer = await queryOne<{ selected_option_index: number }>(
+    db,
+    `
+      SELECT selected_option_index
+      FROM session_answers
+      WHERE session_id = ? AND set_date = ? AND question_id = ?
+    `,
+    [sessionId, state.dateKey, currentQuestion.id]
+  );
 
   if (existingAnswer) {
     return {
@@ -753,8 +785,9 @@ export function submitAnswer(sessionId: string, selectedOptionIndex: number) {
   const newScore = state.session.score + (isCorrect ? 1 : 0);
   const nextIndex = completed ? questions.length : state.session.currentQIndex + 1;
 
-  const transaction = db.transaction(() => {
-    db.prepare(
+  await withWriteTransaction(async (transaction) => {
+    await executeStatement(
+      transaction,
       `
         INSERT INTO session_answers (
           session_id,
@@ -765,109 +798,161 @@ export function submitAnswer(sessionId: string, selectedOptionIndex: number) {
           is_correct,
           answered_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?)
-      `
-    ).run(
-      sessionId,
-      state.dateKey,
-      currentQuestion.id,
-      currentQuestion.position,
-      selectedOptionIndex,
-      isCorrect ? 1 : 0,
-      now
+      `,
+      [
+        sessionId,
+        state.dateKey,
+        currentQuestion.id,
+        currentQuestion.position,
+        selectedOptionIndex,
+        isCorrect ? 1 : 0,
+        now
+      ]
     );
 
-    db.prepare(
+    await executeStatement(
+      transaction,
       `
         UPDATE daily_sessions
         SET current_q_index = ?, score = ?, completed_at = ?, last_seen_at = ?
         WHERE session_id = ? AND set_date = ?
-      `
-    ).run(nextIndex, newScore, completed ? now : null, now, sessionId, state.dateKey);
+      `,
+      [nextIndex, newScore, completed ? now : null, now, sessionId, state.dateKey]
+    );
   });
 
-  transaction();
-
-  recordEvent("answer_submitted", state.dateKey, sessionId, currentQuestion.id, {
+  await recordEvent("answer_submitted", state.dateKey, sessionId, currentQuestion.id, {
     questionPosition: currentQuestion.position,
     selectedOptionIndex,
     isCorrect
   });
 
   if (completed) {
-    recordEvent("session_completed", state.dateKey, sessionId, undefined, { score: newScore });
+    await recordEvent("session_completed", state.dateKey, sessionId, undefined, { score: newScore });
   }
 
   return {
     completed,
     score: newScore,
-    session: getSession(sessionId, state.dateKey),
+    session: await getSession(sessionId, state.dateKey),
     review: serializeReview(currentQuestion, selectedOptionIndex)
   };
 }
 
-export function saveFeedback(sessionId: string, emoji: string) {
+export async function saveFeedback(sessionId: string, emoji: string) {
   if (!["happy", "neutral", "sad"].includes(emoji)) {
     throw new Error("Feedback emoji must be one of happy, neutral, or sad.");
   }
 
-  const state = buildState(sessionId, false);
+  const state = await buildState(sessionId, false);
 
   if (state.status !== "completed" || !state.session) {
     throw new Error("Feedback can only be saved after a completed session.");
   }
 
-  db.prepare(
-    "UPDATE daily_sessions SET feedback_emoji = ?, last_seen_at = ? WHERE session_id = ? AND set_date = ?"
-  ).run(emoji, new Date().toISOString(), sessionId, state.dateKey);
+  const db = await getDb();
 
-  recordEvent("feedback_submitted", state.dateKey, sessionId, undefined, { emoji });
+  await executeStatement(
+    db,
+    "UPDATE daily_sessions SET feedback_emoji = ?, last_seen_at = ? WHERE session_id = ? AND set_date = ?",
+    [emoji, new Date().toISOString(), sessionId, state.dateKey]
+  );
+
+  await recordEvent("feedback_submitted", state.dateKey, sessionId, undefined, { emoji });
 
   return buildState(sessionId, false);
 }
 
-export function uploadQuestions(rawQuestions: unknown[]) {
-  return insertQuestions(db, rawQuestions);
+export async function uploadQuestions(rawQuestions: unknown[]) {
+  const questions = rawQuestions.map(normalizeQuestionInput);
+
+  await withWriteTransaction(async (transaction) => {
+    const maxSequenceRow = await queryOne<{ value: number }>(
+      transaction,
+      "SELECT COALESCE(MAX(sequence_number), 0) AS value FROM question_pool"
+    );
+    const maxSequence = Number(maxSequenceRow?.value ?? 0);
+    const createdAt = new Date().toISOString();
+
+    for (const [index, question] of questions.entries()) {
+      await executeStatement(
+        transaction,
+        `
+          INSERT INTO question_pool (
+            sequence_number,
+            prompt,
+            options_json,
+            correct_option_index,
+            explanation,
+            wrong_reasons_json,
+            teaching_pearl,
+            core_takeaway,
+            references_text,
+            created_at,
+            updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `,
+        [
+          maxSequence + index + 1,
+          question.prompt,
+          JSON.stringify(question.options),
+          question.correctOptionIndex,
+          question.explanation,
+          JSON.stringify(question.wrongReasons),
+          question.teachingPearl,
+          question.coreTakeaway,
+          question.referencesText ?? null,
+          createdAt,
+          createdAt
+        ]
+      );
+    }
+  });
+
+  return { inserted: questions.length };
 }
 
-export function getAdminQuestions() {
-  const rows = db
-    .prepare(
-      `
-        SELECT
-          ${questionSelectFields},
-          COUNT(DISTINCT dsq.id) AS assigned_count,
-          COUNT(DISTINCT sa.id) AS answer_count
-        FROM question_pool q
-        LEFT JOIN daily_set_questions dsq ON dsq.question_id = q.id
-        LEFT JOIN session_answers sa ON sa.question_id = q.id
-        GROUP BY
-          q.id,
-          q.sequence_number,
-          q.prompt,
-          q.options_json,
-          q.correct_option_index,
-          q.explanation,
-          q.wrong_reasons_json,
-          q.teaching_pearl,
-          q.core_takeaway,
-          q.references_text,
-          q.is_active,
-          q.created_at,
-          q.updated_at
-        ORDER BY q.sequence_number ASC
-      `
-    )
-    .all() as AdminQuestionRow[];
+export async function getAdminQuestions() {
+  const db = await getDb();
+  const rows = await queryAll<AdminQuestionRow>(
+    db,
+    `
+      SELECT
+        ${questionSelectFields},
+        COUNT(DISTINCT dsq.id) AS assigned_count,
+        COUNT(DISTINCT sa.id) AS answer_count
+      FROM question_pool q
+      LEFT JOIN daily_set_questions dsq ON dsq.question_id = q.id
+      LEFT JOIN session_answers sa ON sa.question_id = q.id
+      GROUP BY
+        q.id,
+        q.sequence_number,
+        q.prompt,
+        q.options_json,
+        q.correct_option_index,
+        q.explanation,
+        q.wrong_reasons_json,
+        q.teaching_pearl,
+        q.core_takeaway,
+        q.references_text,
+        q.is_active,
+        q.created_at,
+        q.updated_at
+      ORDER BY q.sequence_number ASC
+    `
+  );
 
   return rows.map(mapAdminQuestion);
 }
 
-export function updateQuestion(questionId: number, rawQuestion: unknown) {
-  const existingQuestion = requireExistingQuestion(questionId);
+export async function updateQuestion(questionId: number, rawQuestion: unknown) {
+  await requireExistingQuestion(questionId);
   const normalized = normalizeQuestionInput(rawQuestion);
   const now = new Date().toISOString();
+  const db = await getDb();
 
-  db.prepare(
+  await executeStatement(
+    db,
     `
       UPDATE question_pool
       SET
@@ -881,83 +966,78 @@ export function updateQuestion(questionId: number, rawQuestion: unknown) {
         references_text = ?,
         updated_at = ?
       WHERE id = ?
-    `
-  ).run(
-    normalized.prompt,
-    JSON.stringify(normalized.options),
-    normalized.correctOptionIndex,
-    normalized.explanation,
-    JSON.stringify(normalized.wrongReasons),
-    normalized.teachingPearl,
-    normalized.coreTakeaway,
-    normalized.referencesText ?? null,
-    now,
-    questionId
+    `,
+    [
+      normalized.prompt,
+      JSON.stringify(normalized.options),
+      normalized.correctOptionIndex,
+      normalized.explanation,
+      JSON.stringify(normalized.wrongReasons),
+      normalized.teachingPearl,
+      normalized.coreTakeaway,
+      normalized.referencesText ?? null,
+      now,
+      questionId
+    ]
   );
 
   return {
-    question: {
-      ...requireExistingQuestion(questionId),
-      isActive: existingQuestion.isActive
-    }
+    question: await requireExistingQuestion(questionId)
   };
 }
 
-export function setQuestionArchived(questionId: number, archived: boolean) {
-  requireExistingQuestion(questionId);
-  const affectedSets = archived ? getDailySetsContainingQuestion(questionId) : [];
+export async function setQuestionArchived(questionId: number, archived: boolean) {
+  await requireExistingQuestion(questionId);
+  const affectedSets = archived ? await getDailySetsContainingQuestion(questionId) : [];
 
-  const transaction = db.transaction(() => {
-    db.prepare("UPDATE question_pool SET is_active = ?, updated_at = ? WHERE id = ?").run(
+  await withWriteTransaction(async (transaction) => {
+    await executeStatement(transaction, "UPDATE question_pool SET is_active = ?, updated_at = ? WHERE id = ?", [
       archived ? 0 : 1,
       new Date().toISOString(),
       questionId
-    );
+    ]);
 
-    affectedSets.forEach((setRow) => {
-      repairDailySet(setRow.set_date);
-    });
+    for (const setRow of affectedSets) {
+      await repairDailySet(setRow.set_date, transaction);
+    }
   });
 
-  transaction();
-
   return {
-    question: requireExistingQuestion(questionId)
+    question: await requireExistingQuestion(questionId)
   };
 }
 
-export function deleteQuestion(questionId: number) {
-  requireExistingQuestion(questionId);
+export async function deleteQuestion(questionId: number) {
+  await requireExistingQuestion(questionId);
+  const affectedSets = await getDailySetsContainingQuestion(questionId);
 
-  const affectedSets = getDailySetsContainingQuestion(questionId);
+  await withWriteTransaction(async (transaction) => {
+    await executeStatement(transaction, "DELETE FROM session_answers WHERE question_id = ?", [questionId]);
+    await executeStatement(transaction, "DELETE FROM daily_set_questions WHERE question_id = ?", [questionId]);
+    await executeStatement(transaction, "DELETE FROM question_pool WHERE id = ?", [questionId]);
 
-  const transaction = db.transaction(() => {
-    db.prepare("DELETE FROM session_answers WHERE question_id = ?").run(questionId);
-    db.prepare("DELETE FROM daily_set_questions WHERE question_id = ?").run(questionId);
-    db.prepare("DELETE FROM question_pool WHERE id = ?").run(questionId);
-
-    affectedSets.forEach((setRow) => {
-      repairDailySet(setRow.set_date);
-    });
+    for (const setRow of affectedSets) {
+      await repairDailySet(setRow.set_date, transaction);
+    }
   });
-
-  transaction();
 
   return { deleted: true };
 }
 
-export function getQuickFacts() {
+export async function getQuickFacts() {
   return getAllQuickFacts();
 }
 
-export function getTodayDailySetAdminState() {
+export async function getTodayDailySetAdminState() {
   const availability = getTodayAvailability();
-  const currentQuestions = getDailySet(availability.dateKey) ? getQuestionsForSet(availability.dateKey) : [];
-  const suggestedQuestions = getExpectedQuestionsForDate(availability.dateKey);
-  const startedSessionCount =
-    (db
-      .prepare("SELECT COUNT(*) AS value FROM daily_sessions WHERE set_date = ?")
-      .get(availability.dateKey) as { value: number }).value ?? 0;
+  const currentQuestions = (await getDailySet(availability.dateKey)) ? await getQuestionsForSet(availability.dateKey) : [];
+  const suggestedQuestions = await getExpectedQuestionsForDate(availability.dateKey);
+  const db = await getDb();
+  const startedSessionCountRow = await queryOne<{ value: number }>(
+    db,
+    "SELECT COUNT(*) AS value FROM daily_sessions WHERE set_date = ?",
+    [availability.dateKey]
+  );
 
   return {
     dateKey: availability.dateKey,
@@ -968,11 +1048,11 @@ export function getTodayDailySetAdminState() {
     currentQuestionIds: currentQuestions.map((question) => question.id),
     suggestedQuestions: suggestedQuestions.map(summarizeQuestion),
     suggestedQuestionIds: suggestedQuestions.map((question) => question.id),
-    startedSessionCount
+    startedSessionCount: Number(startedSessionCountRow?.value ?? 0)
   };
 }
 
-export function overrideTodayDailySet(questionIds: number[]) {
+export async function overrideTodayDailySet(questionIds: number[]) {
   const availability = getTodayAvailability();
 
   if (availability.isWeekend) {
@@ -985,111 +1065,135 @@ export function overrideTodayDailySet(questionIds: number[]) {
     throw new Error("Choose exactly 3 active questions for today's set.");
   }
 
-  const selectedQuestions = uniqueQuestionIds.map((questionId) => {
-    const question = requireExistingQuestion(questionId);
+  const selectedQuestions: StoredQuestion[] = [];
+
+  for (const questionId of uniqueQuestionIds) {
+    const question = await requireExistingQuestion(questionId);
 
     if (!question.isActive) {
       throw new Error(`Question #${question.sequenceNumber} is archived. Restore it before using it in today's set.`);
     }
 
-    return question;
+    selectedQuestions.push(question);
+  }
+
+  await withWriteTransaction(async (transaction) => {
+    const dailySet =
+      (await getDailySet(availability.dateKey, transaction)) ?? (await createDailySet(transaction, availability.dateKey));
+    await replaceDailySetQuestions(transaction, dailySet.id, selectedQuestions);
+    await executeStatement(transaction, "DELETE FROM session_answers WHERE set_date = ?", [availability.dateKey]);
+    await executeStatement(transaction, "DELETE FROM daily_sessions WHERE set_date = ?", [availability.dateKey]);
   });
 
-  const transaction = db.transaction(() => {
-    const dailySet = getDailySet(availability.dateKey) ?? createDailySet(availability.dateKey);
-    replaceDailySetQuestions(dailySet.id, selectedQuestions);
-    db.prepare("DELETE FROM session_answers WHERE set_date = ?").run(availability.dateKey);
-    db.prepare("DELETE FROM daily_sessions WHERE set_date = ?").run(availability.dateKey);
-  });
-
-  transaction();
-
-  recordEvent("admin_daily_set_override", availability.dateKey, undefined, undefined, {
+  await recordEvent("admin_daily_set_override", availability.dateKey, undefined, undefined, {
     questionIds: uniqueQuestionIds
   });
 
   return getTodayDailySetAdminState();
 }
 
-export function createQuickFact(rawQuickFact: unknown) {
+export async function createQuickFact(rawQuickFact: unknown) {
   const quickFact = normalizeQuickFactInput(rawQuickFact);
   const now = new Date().toISOString();
-  const result = db
-    .prepare("INSERT INTO quick_facts (title, fact, created_at, updated_at) VALUES (?, ?, ?, ?)")
-    .run(quickFact.title, quickFact.fact, now, now);
+  const db = await getDb();
+  const result = await executeStatement(
+    db,
+    "INSERT INTO quick_facts (title, fact, created_at, updated_at) VALUES (?, ?, ?, ?)",
+    [quickFact.title, quickFact.fact, now, now]
+  );
 
   return {
-    quickFact: requireExistingQuickFact(Number(result.lastInsertRowid))
+    quickFact: await requireExistingQuickFact(Number(result.lastInsertRowid ?? 0))
   };
 }
 
-export function updateQuickFact(quickFactId: number, rawQuickFact: unknown) {
-  requireExistingQuickFact(quickFactId);
+export async function updateQuickFact(quickFactId: number, rawQuickFact: unknown) {
+  await requireExistingQuickFact(quickFactId);
   const quickFact = normalizeQuickFactInput(rawQuickFact);
+  const db = await getDb();
 
-  db.prepare(
+  await executeStatement(
+    db,
     `
       UPDATE quick_facts
       SET title = ?, fact = ?, updated_at = ?
       WHERE id = ?
-    `
-  ).run(quickFact.title, quickFact.fact, new Date().toISOString(), quickFactId);
+    `,
+    [quickFact.title, quickFact.fact, new Date().toISOString(), quickFactId]
+  );
 
   return {
-    quickFact: requireExistingQuickFact(quickFactId)
+    quickFact: await requireExistingQuickFact(quickFactId)
   };
 }
 
-export function deleteQuickFact(quickFactId: number) {
-  requireExistingQuickFact(quickFactId);
-  db.prepare("DELETE FROM quick_facts WHERE id = ?").run(quickFactId);
+export async function deleteQuickFact(quickFactId: number) {
+  await requireExistingQuickFact(quickFactId);
+  const db = await getDb();
+  await executeStatement(db, "DELETE FROM quick_facts WHERE id = ?", [quickFactId]);
   return { deleted: true };
 }
 
-export function resetLearnerStats() {
-  const transaction = db.transaction(() => {
-    db.prepare("DELETE FROM analytics_events").run();
-    db.prepare("DELETE FROM session_answers").run();
-    db.prepare("DELETE FROM daily_sessions").run();
-    db.prepare("DELETE FROM daily_set_questions").run();
-    db.prepare("DELETE FROM daily_sets").run();
+export async function resetLearnerStats() {
+  await withWriteTransaction(async (transaction) => {
+    await executeStatement(transaction, "DELETE FROM analytics_events");
+    await executeStatement(transaction, "DELETE FROM session_answers");
+    await executeStatement(transaction, "DELETE FROM daily_sessions");
+    await executeStatement(transaction, "DELETE FROM daily_set_questions");
+    await executeStatement(transaction, "DELETE FROM daily_sets");
   });
-
-  transaction();
 
   return { reset: true };
 }
 
-export function getAnalytics() {
-  const totalVisits =
-    (db
-      .prepare("SELECT COUNT(*) AS value FROM analytics_events WHERE event_type = 'visit'")
-      .get() as { value: number }).value ?? 0;
-  const sessionsStarted =
-    (db.prepare("SELECT COUNT(*) AS value FROM daily_sessions").get() as { value: number }).value ?? 0;
-  const sessionsCompleted =
-    (db
-      .prepare("SELECT COUNT(*) AS value FROM daily_sessions WHERE completed_at IS NOT NULL")
-      .get() as { value: number }).value ?? 0;
-  const averageScore =
-    (db
-      .prepare("SELECT AVG(score * 1.0) AS value FROM daily_sessions WHERE completed_at IS NOT NULL")
-      .get() as { value: number | null }).value ?? 0;
-  const questionPoolCount =
-    (db.prepare("SELECT COUNT(*) AS value FROM question_pool").get() as { value: number }).value ?? 0;
-  const activeQuestionCount =
-    (db.prepare("SELECT COUNT(*) AS value FROM question_pool WHERE is_active = 1").get() as { value: number }).value ??
-    0;
-  const archivedQuestionCount =
-    (db.prepare("SELECT COUNT(*) AS value FROM question_pool WHERE is_active = 0").get() as { value: number }).value ??
-    0;
-  const usedQuestionCount =
-    (db
-      .prepare("SELECT COUNT(DISTINCT question_id) AS value FROM daily_set_questions")
-      .get() as { value: number }).value ?? 0;
-  const remainingQuestions =
-    (db
-      .prepare(
+export async function getAnalytics() {
+  const db = await getDb();
+  const totalVisits = Number(
+    (
+      await queryOne<{ value: number }>(db, "SELECT COUNT(*) AS value FROM analytics_events WHERE event_type = 'visit'")
+    )?.value ?? 0
+  );
+  const sessionsStarted = Number(
+    (await queryOne<{ value: number }>(db, "SELECT COUNT(*) AS value FROM daily_sessions"))?.value ?? 0
+  );
+  const sessionsCompleted = Number(
+    (
+      await queryOne<{ value: number }>(
+        db,
+        "SELECT COUNT(*) AS value FROM daily_sessions WHERE completed_at IS NOT NULL"
+      )
+    )?.value ?? 0
+  );
+  const averageScore = Number(
+    (
+      await queryOne<{ value: number | null }>(
+        db,
+        "SELECT AVG(score * 1.0) AS value FROM daily_sessions WHERE completed_at IS NOT NULL"
+      )
+    )?.value ?? 0
+  );
+  const questionPoolCount = Number(
+    (await queryOne<{ value: number }>(db, "SELECT COUNT(*) AS value FROM question_pool"))?.value ?? 0
+  );
+  const activeQuestionCount = Number(
+    (
+      await queryOne<{ value: number }>(db, "SELECT COUNT(*) AS value FROM question_pool WHERE is_active = 1")
+    )?.value ?? 0
+  );
+  const archivedQuestionCount = Number(
+    (
+      await queryOne<{ value: number }>(db, "SELECT COUNT(*) AS value FROM question_pool WHERE is_active = 0")
+    )?.value ?? 0
+  );
+  const usedQuestionCount = Number(
+    (
+      await queryOne<{ value: number }>(db, "SELECT COUNT(DISTINCT question_id) AS value FROM daily_set_questions")
+    )?.value ?? 0
+  );
+  const remainingQuestions = Number(
+    (
+      await queryOne<{ value: number }>(
+        db,
         `
           SELECT COUNT(*) AS value
           FROM question_pool q
@@ -1097,86 +1201,92 @@ export function getAnalytics() {
             AND q.id NOT IN (SELECT question_id FROM daily_set_questions)
         `
       )
-      .get() as { value: number }).value ?? 0;
+    )?.value ?? 0
+  );
 
-  const dailyVisits = db
-    .prepare(
-      `
-        SELECT set_date, COUNT(*) AS visits
-        FROM analytics_events
-        WHERE event_type = 'visit'
-        GROUP BY set_date
-        ORDER BY set_date DESC
-      `
-    )
-    .all() as Array<{ set_date: string; visits: number }>;
+  const dailyVisits = await queryAll<{ set_date: string; visits: number }>(
+    db,
+    `
+      SELECT set_date, COUNT(*) AS visits
+      FROM analytics_events
+      WHERE event_type = 'visit'
+      GROUP BY set_date
+      ORDER BY set_date DESC
+    `
+  );
 
-  const dailySessions = db
-    .prepare(
-      `
-        SELECT
-          set_date,
-          COUNT(*) AS started,
-          SUM(CASE WHEN completed_at IS NOT NULL THEN 1 ELSE 0 END) AS completed,
-          AVG(CASE WHEN completed_at IS NOT NULL THEN score * 1.0 END) AS average_score
-        FROM daily_sessions
-        GROUP BY set_date
-        ORDER BY set_date DESC
-      `
-    )
-    .all() as Array<{ set_date: string; started: number; completed: number; average_score: number | null }>;
+  const dailySessions = await queryAll<{
+    set_date: string;
+    started: number;
+    completed: number;
+    average_score: number | null;
+  }>(
+    db,
+    `
+      SELECT
+        set_date,
+        COUNT(*) AS started,
+        SUM(CASE WHEN completed_at IS NOT NULL THEN 1 ELSE 0 END) AS completed,
+        AVG(CASE WHEN completed_at IS NOT NULL THEN score * 1.0 END) AS average_score
+      FROM daily_sessions
+      GROUP BY set_date
+      ORDER BY set_date DESC
+    `
+  );
 
-  const monthlySessions = db
-    .prepare(
-      `
-        SELECT
-          SUBSTR(set_date, 1, 7) AS month_key,
-          COUNT(*) AS started,
-          SUM(CASE WHEN completed_at IS NOT NULL THEN 1 ELSE 0 END) AS completed,
-          AVG(CASE WHEN completed_at IS NOT NULL THEN score * 1.0 END) AS average_score
-        FROM daily_sessions
-        GROUP BY month_key
-        ORDER BY month_key DESC
-      `
-    )
-    .all() as Array<{ month_key: string; started: number; completed: number; average_score: number | null }>;
+  const monthlySessions = await queryAll<{
+    month_key: string;
+    started: number;
+    completed: number;
+    average_score: number | null;
+  }>(
+    db,
+    `
+      SELECT
+        SUBSTR(set_date, 1, 7) AS month_key,
+        COUNT(*) AS started,
+        SUM(CASE WHEN completed_at IS NOT NULL THEN 1 ELSE 0 END) AS completed,
+        AVG(CASE WHEN completed_at IS NOT NULL THEN score * 1.0 END) AS average_score
+      FROM daily_sessions
+      GROUP BY month_key
+      ORDER BY month_key DESC
+    `
+  );
 
-  const monthlyVisits = db
-    .prepare(
-      `
-        SELECT SUBSTR(set_date, 1, 7) AS month_key, COUNT(*) AS visits
-        FROM analytics_events
-        WHERE event_type = 'visit'
-        GROUP BY month_key
-        ORDER BY month_key DESC
-      `
-    )
-    .all() as Array<{ month_key: string; visits: number }>;
+  const monthlyVisits = await queryAll<{ month_key: string; visits: number }>(
+    db,
+    `
+      SELECT SUBSTR(set_date, 1, 7) AS month_key, COUNT(*) AS visits
+      FROM analytics_events
+      WHERE event_type = 'visit'
+      GROUP BY month_key
+      ORDER BY month_key DESC
+    `
+  );
 
-  const questionAccuracy = db
-    .prepare(
-      `
-        SELECT
-          q.id,
-          q.sequence_number,
-          q.prompt,
-          q.is_active,
-          COUNT(sa.id) AS attempts,
-          COALESCE(SUM(sa.is_correct), 0) AS correct_answers
-        FROM question_pool q
-        LEFT JOIN session_answers sa ON sa.question_id = q.id
-        GROUP BY q.id, q.sequence_number, q.prompt, q.is_active
-        ORDER BY q.sequence_number ASC
-      `
-    )
-    .all() as Array<{
+  const questionAccuracy = await queryAll<{
     id: number;
     sequence_number: number;
     prompt: string;
     is_active: number;
     attempts: number;
     correct_answers: number;
-  }>;
+  }>(
+    db,
+    `
+      SELECT
+        q.id,
+        q.sequence_number,
+        q.prompt,
+        q.is_active,
+        COUNT(sa.id) AS attempts,
+        COALESCE(SUM(sa.is_correct), 0) AS correct_answers
+      FROM question_pool q
+      LEFT JOIN session_answers sa ON sa.question_id = q.id
+      GROUP BY q.id, q.sequence_number, q.prompt, q.is_active
+      ORDER BY q.sequence_number ASC
+    `
+  );
 
   const dailyMap = new Map<
     string,
@@ -1186,7 +1296,7 @@ export function getAnalytics() {
   dailyVisits.forEach((row) => {
     dailyMap.set(row.set_date, {
       period: row.set_date,
-      visits: row.visits,
+      visits: Number(row.visits),
       sessionsStarted: 0,
       sessionsCompleted: 0,
       averageScore: null
@@ -1202,9 +1312,9 @@ export function getAnalytics() {
       averageScore: null
     };
 
-    current.sessionsStarted = row.started;
-    current.sessionsCompleted = row.completed;
-    current.averageScore = row.average_score;
+    current.sessionsStarted = Number(row.started);
+    current.sessionsCompleted = Number(row.completed ?? 0);
+    current.averageScore = row.average_score === null ? null : Number(row.average_score);
     dailyMap.set(row.set_date, current);
   });
 
@@ -1216,7 +1326,7 @@ export function getAnalytics() {
   monthlyVisits.forEach((row) => {
     monthlyMap.set(row.month_key, {
       period: row.month_key,
-      visits: row.visits,
+      visits: Number(row.visits),
       sessionsStarted: 0,
       sessionsCompleted: 0,
       averageScore: null
@@ -1232,9 +1342,9 @@ export function getAnalytics() {
       averageScore: null
     };
 
-    current.sessionsStarted = row.started;
-    current.sessionsCompleted = row.completed;
-    current.averageScore = row.average_score;
+    current.sessionsStarted = Number(row.started);
+    current.sessionsCompleted = Number(row.completed ?? 0);
+    current.averageScore = row.average_score === null ? null : Number(row.average_score);
     monthlyMap.set(row.month_key, current);
   });
 
@@ -1250,16 +1360,16 @@ export function getAnalytics() {
       usedQuestionCount,
       remainingQuestions
     },
-    daily: Array.from(dailyMap.values()).sort((a, b) => b.period.localeCompare(a.period)),
-    monthly: Array.from(monthlyMap.values()).sort((a, b) => b.period.localeCompare(a.period)),
+    daily: Array.from(dailyMap.values()).sort((left, right) => right.period.localeCompare(left.period)),
+    monthly: Array.from(monthlyMap.values()).sort((left, right) => right.period.localeCompare(left.period)),
     questionAccuracy: questionAccuracy.map((row) => ({
       questionId: row.id,
       sequenceNumber: row.sequence_number,
       prompt: row.prompt,
       isActive: Boolean(row.is_active),
-      attempts: row.attempts,
-      correctAnswers: row.correct_answers,
-      accuracy: row.attempts === 0 ? null : row.correct_answers / row.attempts
+      attempts: Number(row.attempts),
+      correctAnswers: Number(row.correct_answers),
+      accuracy: Number(row.attempts) === 0 ? null : Number(row.correct_answers) / Number(row.attempts)
     }))
   };
 }

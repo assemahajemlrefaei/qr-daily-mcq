@@ -3,8 +3,8 @@ import { NextRequest, NextResponse } from "next/server";
 import { ADMIN_COOKIE_NAME, isAuthorizedAdminCookie } from "@/lib/admin";
 import { getAdminQuestions } from "@/lib/store";
 
-function buildMarkdownExport() {
-  const questions = getAdminQuestions();
+async function buildMarkdownExport() {
+  const questions = await getAdminQuestions();
   const lines: string[] = [
     "# QR Daily MCQ Question Bank",
     "",
@@ -28,7 +28,9 @@ function buildMarkdownExport() {
     });
 
     lines.push("");
-    lines.push(`Correct answer: ${String.fromCharCode(65 + question.correctOptionIndex)}. ${question.options[question.correctOptionIndex]}`);
+    lines.push(
+      `Correct answer: ${String.fromCharCode(65 + question.correctOptionIndex)}. ${question.options[question.correctOptionIndex]}`
+    );
     lines.push("");
     lines.push("### Explanation");
     lines.push(question.explanation);
@@ -63,10 +65,10 @@ function buildMarkdownExport() {
     lines.push("");
   });
 
-  return lines.join("\n");
+  return { markdown: lines.join("\n"), questions };
 }
 
-export function GET(request: NextRequest) {
+export async function GET(request: NextRequest) {
   const cookieValue = request.cookies.get(ADMIN_COOKIE_NAME)?.value;
 
   if (!isAuthorizedAdminCookie(cookieValue)) {
@@ -74,7 +76,7 @@ export function GET(request: NextRequest) {
   }
 
   const format = request.nextUrl.searchParams.get("format")?.toLowerCase() ?? "md";
-  const questions = getAdminQuestions();
+  const { markdown, questions } = await buildMarkdownExport();
 
   if (format === "json") {
     return NextResponse.json(
@@ -91,7 +93,7 @@ export function GET(request: NextRequest) {
     );
   }
 
-  return new NextResponse(buildMarkdownExport(), {
+  return new NextResponse(markdown, {
     headers: {
       "Content-Type": "text/markdown; charset=utf-8",
       "Content-Disposition": 'attachment; filename="qr-daily-mcq-question-bank.md"'

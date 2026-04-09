@@ -6,3 +6,6 @@ data/app.db-wal
 .env.local
 npm-debug.log*
 *.tsbuildinfo
+
+.vercel
+.env*.local

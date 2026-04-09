@@ -10,5 +10,5 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: "sessionId is required." }, { status: 400 });
   }
 
-  return NextResponse.json(startSession(sessionId));
+  return NextResponse.json(await startSession(sessionId));
 }

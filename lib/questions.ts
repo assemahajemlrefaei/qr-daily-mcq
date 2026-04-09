@@ -1,5 +1,3 @@
-import type Database from "better-sqlite3";
-
 import { normalizeNarrativeSection } from "@/lib/question-parser";
 import type { QuestionInput, StoredQuestion } from "@/lib/types";
 
@@ -117,53 +115,6 @@ export function normalizeQuestionInput(rawQuestion: unknown): QuestionInput {
     coreTakeaway: requireNarrativeText(source.coreTakeaway, "coreTakeaway"),
     referencesText: normalizeReferencesText(source.referencesText ?? source.references)
   };
-}
-
-export function insertQuestions(database: Database.Database, rawQuestions: unknown[]) {
-  const questions = rawQuestions.map(normalizeQuestionInput);
-  const maxSequence =
-    (database.prepare("SELECT COALESCE(MAX(sequence_number), 0) AS value FROM question_pool").get() as {
-      value: number;
-    }).value ?? 0;
-  const insert = database.prepare(`
-    INSERT INTO question_pool (
-      sequence_number,
-      prompt,
-      options_json,
-      correct_option_index,
-      explanation,
-      wrong_reasons_json,
-      teaching_pearl,
-      core_takeaway,
-      references_text,
-      created_at,
-      updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `);
-
-  const transaction = database.transaction(() => {
-    const createdAt = new Date().toISOString();
-
-    questions.forEach((question, index) => {
-      insert.run(
-        maxSequence + index + 1,
-        question.prompt,
-        JSON.stringify(question.options),
-        question.correctOptionIndex,
-        question.explanation,
-        JSON.stringify(question.wrongReasons),
-        question.teachingPearl,
-        question.coreTakeaway,
-        question.referencesText ?? null,
-        createdAt,
-        createdAt
-      );
-    });
-  });
-
-  transaction();
-
-  return { inserted: questions.length };
 }
 
 export function parseStoredQuestion(row: QuestionRow): StoredQuestion {
