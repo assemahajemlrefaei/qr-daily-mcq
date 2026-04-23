@@ -1,9 +1,10 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 
+import { getClinicBlockInfo, getClinicRotationStartDate, selectSharedQuestionBlock } from "@/lib/clinic-rotation";
 import { parseFormattedQuestion } from "@/lib/question-parser";
-import type { AdminQuestion, QuickFact } from "@/lib/types";
+import type { AdminQuestion, ClinicContext, QuickFact } from "@/lib/types";
 
 type AnalyticsResponse = {
   summary: {
@@ -31,6 +32,16 @@ type AnalyticsResponse = {
     sessionsCompleted: number;
     averageScore: number | null;
   }>;
+  clinicGroups: Array<{
+    groupNumber: number | null;
+    groupLabel: string;
+    visits: number;
+    sessionsStarted: number;
+    sessionsCompleted: number;
+    questionsCompleted: number;
+    correctAnswers: number;
+    accuracy: number | null;
+  }>;
   questionAccuracy: Array<{
     questionId: number;
     sequenceNumber: number;
@@ -54,6 +65,7 @@ type QuickFactsResponse = {
 
 type DailySetResponse = {
   dateKey: string;
+  clinic: ClinicContext;
   isWeekend: boolean;
   beforeRelease: boolean;
   isLive: boolean;
@@ -89,6 +101,14 @@ type QuestionDraft = {
 type QuickFactDraft = {
   title: string;
   fact: string;
+};
+
+type SectionPanelProps = {
+  title: string;
+  description: string;
+  children: ReactNode;
+  defaultOpen?: boolean;
+  pill?: string;
 };
 
 const examplePayload = JSON.stringify(
@@ -136,6 +156,18 @@ function formatPercent(value: number | null) {
   }
 
   return `${Math.round(value * 100)}%`;
+}
+
+function formatQuestionSliceLabel(sequenceNumbers: number[]) {
+  if (sequenceNumbers.length === 0) {
+    return "Not enough active questions";
+  }
+
+  if (sequenceNumbers.length === 1) {
+    return `#${sequenceNumbers[0]}`;
+  }
+
+  return `#${sequenceNumbers[0]} to #${sequenceNumbers[sequenceNumbers.length - 1]}`;
 }
 
 function emptyDraft(): QuestionDraft {
@@ -205,6 +237,26 @@ function resolveSelectedId<T extends { id: number }>(items: T[], selection: Sele
   return items[0]?.id ?? null;
 }
 
+function CollapsibleSection({ title, description, children, defaultOpen = false, pill }: SectionPanelProps) {
+  return (
+    <details className="collapsible-panel" open={defaultOpen}>
+      <summary className="collapsible-summary">
+        <div className="collapsible-summary-copy">
+          <strong>{title}</strong>
+          <span>{description}</span>
+        </div>
+        <div className="collapsible-summary-meta">
+          {pill ? <span className="meta-pill">{pill}</span> : null}
+          <span className="collapsible-indicator" aria-hidden="true">
+            ▾
+          </span>
+        </div>
+      </summary>
+      <div className="collapsible-content">{children}</div>
+    </details>
+  );
+}
+
 function QuestionFields({
   title,
   description,
@@ -213,7 +265,8 @@ function QuestionFields({
   submitLabel,
   onSubmit,
   busy,
-  submitId
+  submitId,
+  hideHeading = false
 }: {
   title: string;
   description: string;
@@ -223,6 +276,7 @@ function QuestionFields({
   onSubmit: (event: React.FormEvent<HTMLFormElement>) => void;
   busy: boolean;
   submitId: string;
+  hideHeading?: boolean;
 }) {
   function patchDraft(partial: Partial<QuestionDraft>) {
     onChange({ ...draft, ...partial });
@@ -270,10 +324,12 @@ function QuestionFields({
 
   return (
     <form className="editor-form" onSubmit={onSubmit}>
-      <div className="section-heading">
-        <h2>{title}</h2>
-        <p>{description}</p>
-      </div>
+      {!hideHeading ? (
+        <div className="section-heading">
+          <h2>{title}</h2>
+          <p>{description}</p>
+        </div>
+      ) : null}
 
       <label className="field-label" htmlFor={`${submitId}-prompt`}>
         Prompt / stem
@@ -403,7 +459,8 @@ function QuickFactFields({
   submitLabel,
   onSubmit,
   busy,
-  submitId
+  submitId,
+  hideHeading = false
 }: {
   title: string;
   description: string;
@@ -413,6 +470,7 @@ function QuickFactFields({
   onSubmit: (event: React.FormEvent<HTMLFormElement>) => void;
   busy: boolean;
   submitId: string;
+  hideHeading?: boolean;
 }) {
   function patchDraft(partial: Partial<QuickFactDraft>) {
     onChange({ ...draft, ...partial });
@@ -420,10 +478,12 @@ function QuickFactFields({
 
   return (
     <form className="editor-form" onSubmit={onSubmit}>
-      <div className="section-heading">
-        <h2>{title}</h2>
-        <p>{description}</p>
-      </div>
+      {!hideHeading ? (
+        <div className="section-heading">
+          <h2>{title}</h2>
+          <p>{description}</p>
+        </div>
+      ) : null}
 
       <label className="field-label" htmlFor={`${submitId}-title`}>
         Title
@@ -711,32 +771,32 @@ export function AdminPanel({ initialAuthorized }: { initialAuthorized: boolean }
 
     const confirmMessage =
       dailySet.startedSessionCount > 0
-        ? `Replace today's set with these 3 questions? This will reset ${dailySet.startedSessionCount} started learner session${dailySet.startedSessionCount === 1 ? "" : "s"} for ${dailySet.dateKey}.`
-        : "Save these 3 questions as today's set?";
+        ? `Replace today's clinic-day set with these 3 questions? This will reset ${dailySet.startedSessionCount} started learner session${dailySet.startedSessionCount === 1 ? "" : "s"} for ${dailySet.dateKey}.`
+        : "Save these 3 questions as today's clinic-day set?";
 
     if (!window.confirm(confirmMessage)) {
       return;
     }
 
-    await saveTodaySet(todayQuestionIds, "Today's set updated.");
+    await saveTodaySet(todayQuestionIds, "Today's clinic-day set updated.");
   }
 
   async function handleUseAutomaticTodaySet() {
     if (!dailySet || dailySet.suggestedQuestionIds.length !== 3) {
-      setDailySetError("The automatic rotation does not have 3 active questions available yet.");
+      setDailySetError("The automatic clinic rotation does not have a full 3-question slice available yet.");
       return;
     }
 
     const confirmMessage =
       dailySet.startedSessionCount > 0
-        ? `Reset today's set back to the automatic next 3 questions? This will reset ${dailySet.startedSessionCount} started learner session${dailySet.startedSessionCount === 1 ? "" : "s"} for ${dailySet.dateKey}.`
-        : "Use the automatic next 3 questions for today?";
+        ? `Reset today's clinic-day set back to the automatic clinic slice? This will reset ${dailySet.startedSessionCount} started learner session${dailySet.startedSessionCount === 1 ? "" : "s"} for ${dailySet.dateKey}.`
+        : "Use the automatic clinic slice for today?";
 
     if (!window.confirm(confirmMessage)) {
       return;
     }
 
-    await saveTodaySet(dailySet.suggestedQuestionIds, "Today's set reset to the automatic next 3 questions.");
+    await saveTodaySet(dailySet.suggestedQuestionIds, "Today's clinic-day set reset to the automatic clinic slice.");
   }
 
   async function handleCreateQuestion(event: React.FormEvent<HTMLFormElement>) {
@@ -1054,6 +1114,30 @@ export function AdminPanel({ initialAuthorized }: { initialAuthorized: boolean }
     ];
   }, [analytics]);
 
+  const activeQuestions = useMemo(
+    () => questions.filter((question) => question.isActive).sort((left, right) => left.sequenceNumber - right.sequenceNumber),
+    [questions]
+  );
+
+  const clinicScheduleRows = useMemo(() => {
+    const currentBlockIndex = dailySet?.clinic.clinicBlockIndex ?? 0;
+
+    return Array.from({ length: 8 }, (_, offset) => {
+      const block = getClinicBlockInfo(currentBlockIndex + offset);
+      const sharedBlock = selectSharedQuestionBlock(activeQuestions, block.questionSetIndex);
+      const sharedSequenceNumbers = sharedBlock.map((question) => question.sequenceNumber);
+      const dayOneSequenceNumbers = sharedBlock.slice(0, 3).map((question) => question.sequenceNumber);
+      const lastDaySequenceNumbers = sharedBlock.slice(-3).map((question) => question.sequenceNumber);
+
+      return {
+        ...block,
+        sharedSequenceLabel: formatQuestionSliceLabel(sharedSequenceNumbers),
+        dayOneLabel: formatQuestionSliceLabel(dayOneSequenceNumbers),
+        dayTenLabel: formatQuestionSliceLabel(lastDaySequenceNumbers)
+      };
+    });
+  }, [activeQuestions, dailySet?.clinic.clinicBlockIndex]);
+
   return (
     <main className="page-shell admin-shell">
       <section className="screen-card admin-card">
@@ -1093,13 +1177,17 @@ export function AdminPanel({ initialAuthorized }: { initialAuthorized: boolean }
           <>
             {loading && !analytics ? <p className="muted-text">Loading analytics...</p> : null}
 
-            <section className="table-panel">
+            <CollapsibleSection
+              title="Learner analytics"
+              description="Clinic-aware totals across visits, starts, completions, and score outcomes."
+              pill={analytics ? `${analytics.summary.sessionsStarted} started` : undefined}
+            >
               <div className="admin-header section-heading-inline">
                 <div className="section-heading">
                   <h2>Learner analytics</h2>
                   <p>
                     Admin visits are excluded from the visit count. Reset clears learner progress and rebuilds future
-                    sets from the active question pool.
+                    clinic-block sets from the active question pool.
                   </p>
                 </div>
                 <button
@@ -1122,20 +1210,24 @@ export function AdminPanel({ initialAuthorized }: { initialAuthorized: boolean }
 
               {analyticsMessage ? <p className="success-text">{analyticsMessage}</p> : null}
               {analyticsError ? <p className="error-text">{analyticsError}</p> : null}
-            </section>
+            </CollapsibleSection>
 
-            <section className="table-panel">
-              <div className="section-heading">
-                <h2>Today's set</h2>
-                <p>
-                  Automatic rotation still picks the next 3 active questions in sequence, but you can override today's
-                  trio here when you want to intervene. Saving a new trio resets any learner sessions already started
-                  for today. The 6:00 AM learner release still applies.
-                </p>
-              </div>
-
+            <CollapsibleSection
+              title="Today's clinic-day set"
+              description="Override or inspect the 3-question slice for the active clinic group."
+              pill={dailySet?.clinic.clinicGroupLabel ?? undefined}
+            >
               <div className="hero-actions">
                 <span className="meta-pill">{dailySet?.dateKey ?? "Today"}</span>
+                <span className="meta-pill">{dailySet?.clinic.clinicGroupLabel ?? "Clinic rotation pending"}</span>
+                {dailySet?.clinic.questionSetNumber ? (
+                  <span className="meta-pill">30-question block {dailySet.clinic.questionSetNumber}</span>
+                ) : null}
+                {dailySet?.clinic.weekdayPosition ? (
+                  <span className="meta-pill">
+                    Day {dailySet.clinic.weekdayPosition}/{dailySet.clinic.totalWeekdays}
+                  </span>
+                ) : null}
                 <span className="meta-pill">
                   {dailySet?.isWeekend ? "Weekend delivery off" : dailySet?.beforeRelease ? "Queued for 6:00 AM" : "Live now"}
                 </span>
@@ -1147,7 +1239,12 @@ export function AdminPanel({ initialAuthorized }: { initialAuthorized: boolean }
 
               <div className="admin-grid">
                 <article className="status-panel">
-                  <strong>Current today set</strong>
+                  <strong>Current clinic-day set</strong>
+                  {dailySet?.clinic.blockStartDate && dailySet?.clinic.blockEndDate ? (
+                    <p className="muted-text">
+                      {dailySet.clinic.clinicGroupLabel} block: {dailySet.clinic.blockStartDate} to {dailySet.clinic.blockEndDate}
+                    </p>
+                  ) : null}
                   {dailySet?.currentQuestions.length ? (
                     <div className="daily-set-list">
                       {dailySet.currentQuestions.map((question) => (
@@ -1163,7 +1260,10 @@ export function AdminPanel({ initialAuthorized }: { initialAuthorized: boolean }
                 </article>
 
                 <article className="status-panel">
-                  <strong>Automatic next 3</strong>
+                  <strong>Automatic clinic slice</strong>
+                  <p className="muted-text">
+                    This is the 3-question slice pulled from the active 30-question clinic block for today's group/day.
+                  </p>
                   {dailySet?.suggestedQuestions.length ? (
                     <div className="daily-set-list">
                       {dailySet.suggestedQuestions.map((question) => (
@@ -1174,7 +1274,9 @@ export function AdminPanel({ initialAuthorized }: { initialAuthorized: boolean }
                       ))}
                     </div>
                   ) : (
-                    <p className="muted-text">At least 3 active questions are needed before the automatic rotation can lock a set.</p>
+                    <p className="muted-text">
+                      At least 30 active questions are needed before the clinic rotation can lock a full 30-question block.
+                    </p>
                   )}
                 </article>
               </div>
@@ -1191,7 +1293,7 @@ export function AdminPanel({ initialAuthorized }: { initialAuthorized: boolean }
                         type="button"
                         className={`question-bank-card daily-set-card ${pickedPosition >= 0 ? "question-bank-card-active" : ""}`}
                         onClick={() => toggleTodayQuestion(question.id)}
-                        disabled={Boolean(dailySet?.isWeekend)}
+                        disabled={Boolean(dailySet?.isWeekend) || dailySet?.clinic.scheduleStarted === false}
                       >
                         <div className="question-bank-topline">
                           <span className="meta-pill">#{question.sequenceNumber}</span>
@@ -1207,7 +1309,12 @@ export function AdminPanel({ initialAuthorized }: { initialAuthorized: boolean }
                 <button
                   className="primary-button"
                   onClick={handleSaveTodaySet}
-                  disabled={busyAction === "save-daily-set" || todayQuestionIds.length !== 3 || Boolean(dailySet?.isWeekend)}
+                  disabled={
+                    busyAction === "save-daily-set" ||
+                    todayQuestionIds.length !== 3 ||
+                    Boolean(dailySet?.isWeekend) ||
+                    dailySet?.clinic.scheduleStarted === false
+                  }
                 >
                   {busyAction === "save-daily-set" ? "Saving..." : "Save today's 3 questions"}
                 </button>
@@ -1217,16 +1324,93 @@ export function AdminPanel({ initialAuthorized }: { initialAuthorized: boolean }
                   disabled={
                     busyAction === "save-daily-set" ||
                     Boolean(dailySet?.isWeekend) ||
+                    dailySet?.clinic.scheduleStarted === false ||
                     (dailySet?.suggestedQuestionIds.length ?? 0) !== 3
                   }
                 >
-                  Use automatic next 3
+                  Use automatic clinic slice
                 </button>
               </div>
 
               {dailySetMessage ? <p className="success-text">{dailySetMessage}</p> : null}
               {dailySetError ? <p className="error-text">{dailySetError}</p> : null}
-            </section>
+            </CollapsibleSection>
+
+            <CollapsibleSection
+              title="Clinic group comparison"
+              description="Participation and performance split by resident clinic group."
+              pill={analytics ? `${analytics.clinicGroups.length} cohorts` : undefined}
+            >
+              <div className="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Group</th>
+                      <th>Visits</th>
+                      <th>Started</th>
+                      <th>Completed</th>
+                      <th>Questions completed</th>
+                      <th>Correct</th>
+                      <th>Accuracy</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {analytics?.clinicGroups.map((row) => (
+                      <tr key={row.groupLabel}>
+                        <td>{row.groupLabel}</td>
+                        <td>{row.visits}</td>
+                        <td>{row.sessionsStarted}</td>
+                        <td>{row.sessionsCompleted}</td>
+                        <td>{row.questionsCompleted}</td>
+                        <td>{row.correctAnswers}</td>
+                        <td>{formatPercent(row.accuracy)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </CollapsibleSection>
+
+            <CollapsibleSection
+              title="Clinic rotation schedule"
+              description="Current and upcoming 2-week group windows, plus which 30-question block each group receives."
+              pill={`Starts ${getClinicRotationStartDate()}`}
+            >
+              <div className="hero-actions">
+                {dailySet?.clinic.clinicGroupLabel ? <span className="meta-pill">Active: {dailySet.clinic.clinicGroupLabel}</span> : null}
+                {dailySet?.clinic.blockEndDate ? <span className="meta-pill">Switches after {dailySet.clinic.blockEndDate}</span> : null}
+                <span className="meta-pill">{activeQuestions.length} active questions in pool</span>
+              </div>
+
+              <div className="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Clinic window</th>
+                      <th>Group</th>
+                      <th>30-question block</th>
+                      <th>Shared question span</th>
+                      <th>Day 1 slice</th>
+                      <th>Day 10 slice</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {clinicScheduleRows.map((row) => (
+                      <tr key={`${row.blockStartDate}-${row.clinicGroupNumber}`}>
+                        <td>
+                          {row.blockStartDate} to {row.blockEndDate}
+                        </td>
+                        <td>{row.clinicGroupLabel}</td>
+                        <td>{row.questionSetNumber}</td>
+                        <td>{row.sharedSequenceLabel}</td>
+                        <td>{row.dayOneLabel}</td>
+                        <td>{row.dayTenLabel}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </CollapsibleSection>
 
             <section className="upload-form">
               <div className="section-heading">
@@ -1251,48 +1435,60 @@ export function AdminPanel({ initialAuthorized }: { initialAuthorized: boolean }
               {smartPasteError ? <p className="error-text">{smartPasteError}</p> : null}
             </section>
 
-            <QuestionFields
-              title="Add question"
-              description="Fill the fields directly instead of composing JSON. Five answer choices are included by default, and optional per-choice notes can be left blank."
-              draft={newDraft}
-              onChange={setNewDraft}
-              submitLabel="Add question to pool"
-              onSubmit={handleCreateQuestion}
-              busy={busyAction === "create"}
-              submitId="create-question"
-            />
+            <CollapsibleSection
+              title="Question authoring"
+              description="Manual add-question form plus optional batch JSON import."
+              pill="Collapsed by default"
+            >
+              <QuestionFields
+                title="Add question"
+                description="Fill the fields directly instead of composing JSON. Five answer choices are included by default, and optional per-choice notes can be left blank."
+                draft={newDraft}
+                onChange={setNewDraft}
+                submitLabel="Add question to pool"
+                onSubmit={handleCreateQuestion}
+                busy={busyAction === "create"}
+                submitId="create-question"
+                hideHeading
+              />
 
-            <details className="upload-form bulk-import-panel">
-              <summary className="bulk-import-summary">Bulk import with JSON</summary>
-              <p className="muted-text">
-                This is optional now. Use it if you already have a batch prepared and want to paste multiple questions at
-                once.
-              </p>
-              <form className="upload-form" onSubmit={handleBulkUpload}>
-                <textarea
-                  className="json-input"
-                  value={bulkJson}
-                  onChange={(event) => setBulkJson(event.target.value)}
-                  spellCheck={false}
-                />
-                <div className="hero-actions">
-                  <button className="secondary-button" type="submit" disabled={busyAction === "bulk-upload"}>
-                    {busyAction === "bulk-upload" ? "Importing..." : "Import JSON batch"}
-                  </button>
-                </div>
-                {uploadMessage ? <p className="success-text">{uploadMessage}</p> : null}
-                {uploadError ? <p className="error-text">{uploadError}</p> : null}
-              </form>
-            </details>
+              <details className="upload-form bulk-import-panel">
+                <summary className="bulk-import-summary">Bulk import with JSON</summary>
+                <p className="muted-text">
+                  This is optional now. Use it if you already have a batch prepared and want to paste multiple questions at
+                  once.
+                </p>
+                <form className="upload-form" onSubmit={handleBulkUpload}>
+                  <textarea
+                    className="json-input"
+                    value={bulkJson}
+                    onChange={(event) => setBulkJson(event.target.value)}
+                    spellCheck={false}
+                  />
+                  <div className="hero-actions">
+                    <button className="secondary-button" type="submit" disabled={busyAction === "bulk-upload"}>
+                      {busyAction === "bulk-upload" ? "Importing..." : "Import JSON batch"}
+                    </button>
+                  </div>
+                  {uploadMessage ? <p className="success-text">{uploadMessage}</p> : null}
+                  {uploadError ? <p className="error-text">{uploadError}</p> : null}
+                </form>
+              </details>
+            </CollapsibleSection>
 
-            <section className="table-panel">
+            <CollapsibleSection
+              title="Question bank"
+              description="Browse, export, archive, delete, and edit the active bank."
+              pill={`${questions.length} questions`}
+            >
               <div className="admin-header section-heading-inline">
                 <div className="section-heading">
                   <h2>Question bank</h2>
                   <p>
-                    Future daily sets always take the next 3 active questions in sequence, wrap after the full pool has
-                    been traversed, and skip archived questions automatically. Deleting a used question also repairs any
-                    affected daily set.
+                    Future clinic blocks take the next 30 active questions in sequence, repeat that same 30-question
+                    block across all 4 clinic groups, then advance to the next 30 after the full 4-group cycle is done.
+                    Archived questions are skipped automatically, and deleting a used question repairs any affected
+                    clinic-day set.
                   </p>
                 </div>
                 <button className="secondary-button" type="button" onClick={handleExportQuestions}>
@@ -1344,27 +1540,34 @@ export function AdminPanel({ initialAuthorized }: { initialAuthorized: boolean }
 
               {questionMessage ? <p className="success-text">{questionMessage}</p> : null}
               {questionError ? <p className="error-text">{questionError}</p> : null}
-            </section>
 
-            {selectedQuestion ? (
-              <QuestionFields
-                title={`Edit question #${selectedQuestion.sequenceNumber}`}
-                description="Update the content anytime. Archive keeps it out of future sets, while delete permanently removes it and repairs affected sets."
-                draft={editDraft}
-                onChange={setEditDraft}
-                submitLabel="Save changes"
-                onSubmit={handleSaveQuestion}
-                busy={busyAction === `save-${selectedQuestion.id}`}
-                submitId={`edit-question-${selectedQuestion.id}`}
-              />
-            ) : null}
+              {selectedQuestion ? (
+                <QuestionFields
+                  title={`Edit question #${selectedQuestion.sequenceNumber}`}
+                  description="Update the content anytime. Archive keeps it out of future sets, while delete permanently removes it and repairs affected sets."
+                  draft={editDraft}
+                  onChange={setEditDraft}
+                  submitLabel="Save changes"
+                  onSubmit={handleSaveQuestion}
+                  busy={busyAction === `save-${selectedQuestion.id}`}
+                  submitId={`edit-question-${selectedQuestion.id}`}
+                  hideHeading
+                />
+              ) : (
+                <section className="table-panel empty-panel">
+                  <div className="section-heading">
+                    <h2>Edit question</h2>
+                    <p>Select a question card to edit it here.</p>
+                  </div>
+                </section>
+              )}
+            </CollapsibleSection>
 
-            <section className="table-panel">
-              <div className="section-heading">
-                <h2>Quick facts</h2>
-                <p>These rotate on the learner result screen after a completed 3-question set.</p>
-              </div>
-
+            <CollapsibleSection
+              title="Quick facts"
+              description="Manage the short teaching pearls shown after a learner completes the daily set."
+              pill={`${quickFacts.length} facts`}
+            >
               <div className="question-bank-grid">
                 {quickFacts.map((quickFact) => (
                   <article
@@ -1394,107 +1597,116 @@ export function AdminPanel({ initialAuthorized }: { initialAuthorized: boolean }
 
               {quickFactMessage ? <p className="success-text">{quickFactMessage}</p> : null}
               {quickFactError ? <p className="error-text">{quickFactError}</p> : null}
-            </section>
 
-            <div className="admin-grid">
-              <QuickFactFields
-                title="Add quick fact"
-                description="Keep these short, useful, and memorable. They rotate automatically on the result screen."
-                draft={newQuickFactDraft}
-                onChange={setNewQuickFactDraft}
-                submitLabel="Add quick fact"
-                onSubmit={handleCreateQuickFact}
-                busy={busyAction === "create-quick-fact"}
-                submitId="create-quick-fact"
-              />
-
-              {selectedQuickFact ? (
+              <div className="admin-grid">
                 <QuickFactFields
-                  title={`Edit quick fact #${selectedQuickFact.id}`}
-                  description="Update any quick fact in place. Changes show up automatically on future result screens."
-                  draft={editQuickFactDraft}
-                  onChange={setEditQuickFactDraft}
-                  submitLabel="Save quick fact"
-                  onSubmit={handleSaveQuickFact}
-                  busy={busyAction === `save-quick-fact-${selectedQuickFact.id}`}
-                  submitId={`edit-quick-fact-${selectedQuickFact.id}`}
+                  title="Add quick fact"
+                  description="Keep these short, useful, and memorable. They rotate automatically on the result screen."
+                  draft={newQuickFactDraft}
+                  onChange={setNewQuickFactDraft}
+                  submitLabel="Add quick fact"
+                  onSubmit={handleCreateQuickFact}
+                  busy={busyAction === "create-quick-fact"}
+                  submitId="create-quick-fact"
+                  hideHeading
                 />
-              ) : (
-                <section className="table-panel empty-panel">
+
+                {selectedQuickFact ? (
+                  <QuickFactFields
+                    title={`Edit quick fact #${selectedQuickFact.id}`}
+                    description="Update any quick fact in place. Changes show up automatically on future result screens."
+                    draft={editQuickFactDraft}
+                    onChange={setEditQuickFactDraft}
+                    submitLabel="Save quick fact"
+                    onSubmit={handleSaveQuickFact}
+                    busy={busyAction === `save-quick-fact-${selectedQuickFact.id}`}
+                    submitId={`edit-quick-fact-${selectedQuickFact.id}`}
+                    hideHeading
+                  />
+                ) : (
+                  <section className="table-panel empty-panel">
+                    <div className="section-heading">
+                      <h2>Edit quick fact</h2>
+                      <p>Select a quick fact card to edit it here.</p>
+                    </div>
+                  </section>
+                )}
+              </div>
+            </CollapsibleSection>
+
+            <CollapsibleSection
+              title="Aggregate trends"
+              description="Daily and monthly rollups for the learner flow."
+              pill="Daily + monthly"
+            >
+              <div className="admin-grid">
+                <section className="table-panel">
                   <div className="section-heading">
-                    <h2>Edit quick fact</h2>
-                    <p>Select a quick fact card to edit it here.</p>
+                    <h2>Daily aggregates</h2>
+                  </div>
+                  <div className="table-wrap">
+                    <table>
+                      <thead>
+                        <tr>
+                          <th>Date</th>
+                          <th>Visits</th>
+                          <th>Started</th>
+                          <th>Completed</th>
+                          <th>Avg score</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {analytics?.daily.map((row) => (
+                          <tr key={row.period}>
+                            <td>{row.period}</td>
+                            <td>{row.visits}</td>
+                            <td>{row.sessionsStarted}</td>
+                            <td>{row.sessionsCompleted}</td>
+                            <td>{formatAverage(row.averageScore)}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
                   </div>
                 </section>
-              )}
-            </div>
 
-            <div className="admin-grid">
-              <section className="table-panel">
-                <div className="section-heading">
-                  <h2>Daily aggregates</h2>
-                </div>
-                <div className="table-wrap">
-                  <table>
-                    <thead>
-                      <tr>
-                        <th>Date</th>
-                        <th>Visits</th>
-                        <th>Started</th>
-                        <th>Completed</th>
-                        <th>Avg score</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {analytics?.daily.map((row) => (
-                        <tr key={row.period}>
-                          <td>{row.period}</td>
-                          <td>{row.visits}</td>
-                          <td>{row.sessionsStarted}</td>
-                          <td>{row.sessionsCompleted}</td>
-                          <td>{formatAverage(row.averageScore)}</td>
+                <section className="table-panel">
+                  <div className="section-heading">
+                    <h2>Monthly aggregates</h2>
+                  </div>
+                  <div className="table-wrap">
+                    <table>
+                      <thead>
+                        <tr>
+                          <th>Month</th>
+                          <th>Visits</th>
+                          <th>Started</th>
+                          <th>Completed</th>
+                          <th>Avg score</th>
                         </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              </section>
-
-              <section className="table-panel">
-                <div className="section-heading">
-                  <h2>Monthly aggregates</h2>
-                </div>
-                <div className="table-wrap">
-                  <table>
-                    <thead>
-                      <tr>
-                        <th>Month</th>
-                        <th>Visits</th>
-                        <th>Started</th>
-                        <th>Completed</th>
-                        <th>Avg score</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {analytics?.monthly.map((row) => (
-                        <tr key={row.period}>
-                          <td>{row.period}</td>
-                          <td>{row.visits}</td>
-                          <td>{row.sessionsStarted}</td>
-                          <td>{row.sessionsCompleted}</td>
-                          <td>{formatAverage(row.averageScore)}</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              </section>
-            </div>
-
-            <section className="table-panel">
-              <div className="section-heading">
-                <h2>Question-level accuracy</h2>
+                      </thead>
+                      <tbody>
+                        {analytics?.monthly.map((row) => (
+                          <tr key={row.period}>
+                            <td>{row.period}</td>
+                            <td>{row.visits}</td>
+                            <td>{row.sessionsStarted}</td>
+                            <td>{row.sessionsCompleted}</td>
+                            <td>{formatAverage(row.averageScore)}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </section>
               </div>
+            </CollapsibleSection>
+
+            <CollapsibleSection
+              title="Question-level accuracy"
+              description="Attempts and correctness for each individual question."
+              pill={analytics ? `${analytics.questionAccuracy.length} tracked` : undefined}
+            >
               <div className="table-wrap">
                 <table>
                   <thead>
@@ -1521,7 +1733,7 @@ export function AdminPanel({ initialAuthorized }: { initialAuthorized: boolean }
                   </tbody>
                 </table>
               </div>
-            </section>
+            </CollapsibleSection>
           </>
         ) : null}
       </section>

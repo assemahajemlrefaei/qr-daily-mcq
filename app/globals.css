@@ -622,6 +622,65 @@ a {
   gap: 12px;
 }
 
+.collapsible-panel {
+  border-radius: 22px;
+  background: var(--surface-strong);
+  border: 1px solid var(--line);
+  box-shadow: var(--shadow-soft);
+}
+
+.collapsible-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 18px;
+  cursor: pointer;
+  list-style: none;
+}
+
+.collapsible-summary::-webkit-details-marker {
+  display: none;
+}
+
+.collapsible-summary-copy {
+  display: grid;
+  gap: 4px;
+}
+
+.collapsible-summary-copy strong {
+  font-size: 1rem;
+  color: var(--navy-900);
+}
+
+.collapsible-summary-copy span {
+  color: var(--navy-500);
+  line-height: 1.55;
+}
+
+.collapsible-summary-meta {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.collapsible-indicator {
+  font-size: 1rem;
+  color: var(--navy-500);
+  transition: transform 160ms ease;
+}
+
+.collapsible-panel[open] .collapsible-indicator {
+  transform: rotate(180deg);
+}
+
+.collapsible-content {
+  display: grid;
+  gap: 16px;
+  padding: 0 18px 18px;
+  border-top: 1px solid var(--line);
+}
+
 .question-bank-grid {
   grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
 }

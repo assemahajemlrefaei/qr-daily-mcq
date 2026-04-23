@@ -199,6 +199,12 @@ export function QuestionFlow() {
               <span className="meta-pill">
                 Question {progressLabel}/{totalVisibleQuestions}
               </span>
+              {state?.clinic.clinicGroupLabel ? <span className="meta-pill">{state.clinic.clinicGroupLabel}</span> : null}
+              {state?.clinic.weekdayPosition ? (
+                <span className="meta-pill">
+                  Clinic day {state.clinic.weekdayPosition}/{state.clinic.totalWeekdays}
+                </span>
+              ) : null}
               <span className="meta-pill">
                 {isCompletedReviewMode ? "Locked review" : activeReview ? "Answer locked" : "Forward only"}
               </span>

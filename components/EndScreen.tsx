@@ -102,6 +102,18 @@ export function EndScreen() {
           <>
             <p className="eyebrow">Today's set complete</p>
 
+            <div className="hero-actions">
+              {state.clinic.clinicGroupLabel ? <span className="meta-pill">{state.clinic.clinicGroupLabel}</span> : null}
+              {state.clinic.weekdayPosition ? (
+                <span className="meta-pill">
+                  Clinic day {state.clinic.weekdayPosition}/{state.clinic.totalWeekdays}
+                </span>
+              ) : null}
+              {state.clinic.questionSetNumber ? (
+                <span className="meta-pill">30-question block {state.clinic.questionSetNumber}</span>
+              ) : null}
+            </div>
+
             <div className="result-layout">
               <div className="score-panel">
                 <div className="score-orb">
@@ -110,7 +122,7 @@ export function EndScreen() {
                   </span>
                 </div>
                 <p className="hero-copy">{scoreMessage(state.session.score)}</p>
-                <p className="muted-text">Come back tomorrow for the next 3 questions in sequence.</p>
+                <p className="muted-text">Come back on the next clinic weekday for the next 3 questions in this block.</p>
               </div>
 
               {quickFact ? (

@@ -6,6 +6,22 @@ export type AppStatus =
   | "in_progress"
   | "completed";
 
+export interface ClinicContext {
+  scheduleStarted: boolean;
+  clinicGroupNumber: 1 | 2 | 3 | 4 | null;
+  clinicGroupLabel: string | null;
+  clinicBlockIndex: number | null;
+  questionSetIndex: number | null;
+  questionSetNumber: number | null;
+  blockStartDate: string | null;
+  blockEndDate: string | null;
+  weekdayIndex: number | null;
+  weekdayPosition: number | null;
+  totalWeekdays: number;
+  questionsPerDay: number;
+  questionsPerBlock: number;
+}
+
 export interface QuestionInput {
   prompt: string;
   options: string[];
@@ -85,6 +101,7 @@ export interface AppStateResponse {
   dateKey: string;
   status: AppStatus;
   message: string;
+  clinic: ClinicContext;
   totalQuestions: number;
   currentPosition: number | null;
   session: SessionState | null;

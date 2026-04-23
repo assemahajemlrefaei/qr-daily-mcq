@@ -118,6 +118,7 @@ export function LandingClient() {
 
             <div className="hero-meta">
               <span className="meta-pill">3 questions</span>
+              <span className="meta-pill">{state?.clinic.clinicGroupLabel ?? "4 clinic groups"}</span>
               <span className="meta-pill">Anonymous session</span>
               <span className="meta-pill">No timers</span>
             </div>
@@ -131,12 +132,12 @@ export function LandingClient() {
             <div className="qr-art" aria-hidden="true" />
             <div className="hero-stat-stack">
               <div className="hero-stat-card">
-                <strong>Sequential sets</strong>
-                <span>Tomorrow automatically picks up with the next 3 active questions.</span>
+                <strong>2-week clinic blocks</strong>
+                <span>Each active clinic group receives the same 30-question block over 10 weekdays.</span>
               </div>
               <div className="hero-stat-card">
-                <strong>Resume same day</strong>
-                <span>Your anonymous browser UUID preserves progress for the current date.</span>
+                <strong>Shared curriculum</strong>
+                <span>After all 4 groups finish that block, the next rotation advances to a new 30-question set.</span>
               </div>
             </div>
           </div>

@@ -1,4 +1,11 @@
 import { executeStatement, getDb, queryAll, queryOne, type DbExecutor, withWriteTransaction } from "@/lib/db";
+import {
+  getClinicContextForDate,
+  getClinicGroupLabel,
+  getClinicRotationStartDate,
+  QUESTIONS_PER_SHARED_BLOCK,
+  selectClinicQuestionsForDate
+} from "@/lib/clinic-rotation";
 import { normalizeQuestionInput, parseStoredQuestion } from "@/lib/questions";
 import { pickQuickFact } from "@/lib/quick-facts";
 import { getTodayAvailability } from "@/lib/time";
@@ -170,6 +177,31 @@ function buildCompletedReviews(session: SessionState, questions: StoredQuestion[
     .filter((review): review is QuestionReview => Boolean(review));
 }
 
+function buildAnalyticsPayload(setDate: string, payload?: unknown) {
+  const clinic = getClinicContextForDate(setDate);
+  const clinicPayload = clinic.scheduleStarted
+    ? {
+        clinicGroupNumber: clinic.clinicGroupNumber,
+        clinicGroupLabel: clinic.clinicGroupLabel,
+        questionSetNumber: clinic.questionSetNumber,
+        weekdayPosition: clinic.weekdayPosition
+      }
+    : { clinicGroupNumber: null, clinicGroupLabel: getClinicGroupLabel(null) };
+
+  if (payload === undefined) {
+    return clinicPayload;
+  }
+
+  if (payload && typeof payload === "object" && !Array.isArray(payload)) {
+    return { ...clinicPayload, ...(payload as Record<string, unknown>) };
+  }
+
+  return {
+    ...clinicPayload,
+    value: payload
+  };
+}
+
 async function recordEvent(
   eventType: string,
   setDate: string,
@@ -191,7 +223,7 @@ async function recordEvent(
       setDate,
       sessionId ?? null,
       questionId ?? null,
-      payload ? JSON.stringify(payload) : null,
+      JSON.stringify(buildAnalyticsPayload(setDate, payload)),
       new Date().toISOString()
     ]
   );
@@ -344,23 +376,7 @@ async function getSetQuestionsById(dailySetId: number, executor?: DbExecutor) {
 
 async function getExpectedQuestionsForDate(dateKey: string, executor?: DbExecutor) {
   const activeQuestions = await getActiveQuestionsOrdered(executor);
-
-  if (activeQuestions.length < 3) {
-    return [];
-  }
-
-  const previousDailySet = await getPreviousDailySet(dateKey, executor);
-
-  if (!previousDailySet) {
-    return activeQuestions.slice(0, 3);
-  }
-
-  const previousQuestions = await getSetQuestionsById(previousDailySet.id, executor);
-  const previousLastSequence = previousQuestions[previousQuestions.length - 1]?.sequenceNumber ?? 0;
-  const startIndex = activeQuestions.findIndex((question) => question.sequenceNumber > previousLastSequence);
-  const firstIndex = startIndex >= 0 ? startIndex : 0;
-
-  return Array.from({ length: 3 }, (_, offset) => activeQuestions[(firstIndex + offset) % activeQuestions.length]);
+  return selectClinicQuestionsForDate(activeQuestions, dateKey);
 }
 
 async function getNextQuestionsForRotation(dateKey: string, executor?: DbExecutor) {
@@ -561,18 +577,41 @@ async function touchSession(sessionId: string, dateKey: string) {
 
 async function buildState(sessionId: string, trackVisit = false, isAdminVisit = false): Promise<AppStateResponse> {
   const availability = getTodayAvailability();
+  const clinic = getClinicContextForDate(availability.dateKey);
 
   if (trackVisit && !isAdminVisit) {
     await recordEvent("visit", availability.dateKey, sessionId, undefined, {
-      status: availability.isWeekend ? "weekend" : availability.beforeRelease ? "before_release" : "live"
+      status: !clinic.scheduleStarted
+        ? "pre_rotation"
+        : availability.isWeekend
+          ? "weekend"
+          : availability.beforeRelease
+            ? "before_release"
+            : "live"
     });
+  }
+
+  if (!clinic.scheduleStarted) {
+    return {
+      dateKey: availability.dateKey,
+      status: "no_questions",
+      message: `Clinic rotation begins on ${getClinicRotationStartDate()}.`,
+      clinic,
+      totalQuestions: 0,
+      currentPosition: null,
+      session: null,
+      currentQuestion: null,
+      quickFact: null,
+      reviewQuestions: null
+    };
   }
 
   if (availability.isWeekend) {
     return {
       dateKey: availability.dateKey,
       status: "weekend",
-      message: "No questions today. Weekday sets go live at 6:00 AM.",
+      message: `${clinic.clinicGroupLabel} is active from ${clinic.blockStartDate} to ${clinic.blockEndDate}. Questions are released on weekdays only.`,
+      clinic,
       totalQuestions: 0,
       currentPosition: null,
       session: null,
@@ -586,7 +625,8 @@ async function buildState(sessionId: string, trackVisit = false, isAdminVisit = 
     return {
       dateKey: availability.dateKey,
       status: "before_release",
-      message: "Today's questions unlock at 6:00 AM.",
+      message: `${clinic.clinicGroupLabel} clinic questions unlock at 6:00 AM.`,
+      clinic,
       totalQuestions: 0,
       currentPosition: null,
       session: null,
@@ -602,7 +642,8 @@ async function buildState(sessionId: string, trackVisit = false, isAdminVisit = 
     return {
       dateKey: availability.dateKey,
       status: "no_questions",
-      message: "At least 3 active questions are required. Add more or restore archived questions in the admin panel.",
+      message: `At least ${QUESTIONS_PER_SHARED_BLOCK} active questions are required to build a full clinic question block. Add more or restore archived questions in the admin panel.`,
+      clinic,
       totalQuestions: 0,
       currentPosition: null,
       session: null,
@@ -618,7 +659,8 @@ async function buildState(sessionId: string, trackVisit = false, isAdminVisit = 
     return {
       dateKey: availability.dateKey,
       status: "no_questions",
-      message: "At least 3 active questions are required. Add more or restore archived questions in the admin panel.",
+      message: `At least ${QUESTIONS_PER_SHARED_BLOCK} active questions are required to build a full clinic question block. Add more or restore archived questions in the admin panel.`,
+      clinic,
       totalQuestions: 0,
       currentPosition: null,
       session: null,
@@ -634,7 +676,8 @@ async function buildState(sessionId: string, trackVisit = false, isAdminVisit = 
     return {
       dateKey: availability.dateKey,
       status: "ready",
-      message: "Today's 3-question set is ready.",
+      message: `${clinic.clinicGroupLabel} day ${clinic.weekdayPosition} of ${clinic.totalWeekdays} is ready.`,
+      clinic,
       totalQuestions: questions.length,
       currentPosition: 1,
       session: null,
@@ -650,7 +693,8 @@ async function buildState(sessionId: string, trackVisit = false, isAdminVisit = 
     return {
       dateKey: availability.dateKey,
       status: "completed",
-      message: "You finished today's questions.",
+      message: `You finished ${clinic.clinicGroupLabel} day ${clinic.weekdayPosition}.`,
+      clinic,
       totalQuestions: questions.length,
       currentPosition: null,
       session,
@@ -665,7 +709,8 @@ async function buildState(sessionId: string, trackVisit = false, isAdminVisit = 
   return {
     dateKey: availability.dateKey,
     status: "in_progress",
-    message: "Pick up where you left off.",
+    message: `Pick up where you left off in ${clinic.clinicGroupLabel} day ${clinic.weekdayPosition}.`,
+    clinic,
     totalQuestions: questions.length,
     currentPosition: currentQuestion ? currentQuestion.position : null,
     session,
@@ -1030,6 +1075,7 @@ export async function getQuickFacts() {
 
 export async function getTodayDailySetAdminState() {
   const availability = getTodayAvailability();
+  const clinic = getClinicContextForDate(availability.dateKey);
   const currentQuestions = (await getDailySet(availability.dateKey)) ? await getQuestionsForSet(availability.dateKey) : [];
   const suggestedQuestions = await getExpectedQuestionsForDate(availability.dateKey);
   const db = await getDb();
@@ -1041,6 +1087,7 @@ export async function getTodayDailySetAdminState() {
 
   return {
     dateKey: availability.dateKey,
+    clinic,
     isWeekend: availability.isWeekend,
     beforeRelease: availability.beforeRelease,
     isLive: availability.isLive,
@@ -1054,6 +1101,11 @@ export async function getTodayDailySetAdminState() {
 
 export async function overrideTodayDailySet(questionIds: number[]) {
   const availability = getTodayAvailability();
+  const clinic = getClinicContextForDate(availability.dateKey);
+
+  if (!clinic.scheduleStarted) {
+    throw new Error(`Clinic rotation begins on ${getClinicRotationStartDate()}, so today's set cannot be overridden yet.`);
+  }
 
   if (availability.isWeekend) {
     throw new Error("Weekend delivery is disabled, so today's set cannot be overridden.");
@@ -1288,6 +1340,27 @@ export async function getAnalytics() {
     `
   );
 
+  const clinicGroupSessions = await queryAll<{
+    set_date: string;
+    completed_at: string | null;
+    answered_questions: number;
+    correct_answers: number;
+  }>(
+    db,
+    `
+      SELECT
+        ds.set_date,
+        ds.completed_at,
+        COUNT(sa.id) AS answered_questions,
+        COALESCE(SUM(sa.is_correct), 0) AS correct_answers
+      FROM daily_sessions ds
+      LEFT JOIN session_answers sa
+        ON sa.session_id = ds.session_id
+       AND sa.set_date = ds.set_date
+      GROUP BY ds.set_date, ds.session_id, ds.completed_at
+    `
+  );
+
   const dailyMap = new Map<
     string,
     { period: string; visits: number; sessionsStarted: number; sessionsCompleted: number; averageScore: number | null }
@@ -1348,6 +1421,78 @@ export async function getAnalytics() {
     monthlyMap.set(row.month_key, current);
   });
 
+  const clinicGroupMap = new Map<
+    string,
+    {
+      groupNumber: number | null;
+      groupLabel: string;
+      visits: number;
+      sessionsStarted: number;
+      sessionsCompleted: number;
+      questionsCompleted: number;
+      correctAnswers: number;
+    }
+  >();
+
+  function getClinicGroupBucket(groupNumber: number | null) {
+    const key = groupNumber === null ? "legacy" : `${groupNumber}`;
+    const existing = clinicGroupMap.get(key);
+
+    if (existing) {
+      return existing;
+    }
+
+    const created = {
+      groupNumber,
+      groupLabel: getClinicGroupLabel(groupNumber),
+      visits: 0,
+      sessionsStarted: 0,
+      sessionsCompleted: 0,
+      questionsCompleted: 0,
+      correctAnswers: 0
+    };
+
+    clinicGroupMap.set(key, created);
+    return created;
+  }
+
+  [1, 2, 3, 4].forEach((groupNumber) => {
+    getClinicGroupBucket(groupNumber as 1 | 2 | 3 | 4);
+  });
+
+  dailyVisits.forEach((row) => {
+    const clinic = getClinicContextForDate(row.set_date);
+    const bucket = getClinicGroupBucket(clinic.scheduleStarted ? clinic.clinicGroupNumber : null);
+    bucket.visits += Number(row.visits);
+  });
+
+  clinicGroupSessions.forEach((row) => {
+    const clinic = getClinicContextForDate(row.set_date);
+    const bucket = getClinicGroupBucket(clinic.scheduleStarted ? clinic.clinicGroupNumber : null);
+    bucket.sessionsStarted += 1;
+    bucket.sessionsCompleted += row.completed_at ? 1 : 0;
+    bucket.questionsCompleted += Number(row.answered_questions ?? 0);
+    bucket.correctAnswers += Number(row.correct_answers ?? 0);
+  });
+
+  const clinicGroups = Array.from(clinicGroupMap.values())
+    .filter(
+      (group) =>
+        group.groupNumber !== null ||
+        group.visits > 0 ||
+        group.sessionsStarted > 0 ||
+        group.questionsCompleted > 0
+    )
+    .sort((left, right) => {
+      const leftOrder = left.groupNumber === null ? 99 : left.groupNumber;
+      const rightOrder = right.groupNumber === null ? 99 : right.groupNumber;
+      return leftOrder - rightOrder;
+    })
+    .map((group) => ({
+      ...group,
+      accuracy: group.questionsCompleted === 0 ? null : group.correctAnswers / group.questionsCompleted
+    }));
+
   return {
     summary: {
       totalVisits,
@@ -1362,6 +1507,7 @@ export async function getAnalytics() {
     },
     daily: Array.from(dailyMap.values()).sort((left, right) => right.period.localeCompare(left.period)),
     monthly: Array.from(monthlyMap.values()).sort((left, right) => right.period.localeCompare(left.period)),
+    clinicGroups,
     questionAccuracy: questionAccuracy.map((row) => ({
       questionId: row.id,
       sequenceNumber: row.sequence_number,
