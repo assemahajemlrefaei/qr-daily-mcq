@@ -1,8 +1,11 @@
 import { executeStatement, getDb, queryAll, queryOne, type DbExecutor, withWriteTransaction } from "@/lib/db";
 import {
+  getClinicBlockInfo,
   getClinicContextForDate,
   getClinicGroupLabel,
   getClinicRotationStartDate,
+  selectSharedQuestionBlock,
+  type ClinicRotationReset,
   QUESTIONS_PER_SHARED_BLOCK,
   selectClinicQuestionsForDate
 } from "@/lib/clinic-rotation";
@@ -74,10 +77,30 @@ type QuickFactRow = {
   updated_at: string | null;
 };
 
+type ClinicRotationResetRow = {
+  id: number;
+  effective_block_index: number;
+  question_set_index: number;
+  created_at: string;
+};
+
 type DailySetQuestionSummary = {
   id: number;
   sequenceNumber: number;
   prompt: string;
+};
+
+type ClinicRotationAnchor = {
+  source: "default" | "admin_reset";
+  effectiveBlockIndex: number | null;
+  effectiveBlockStartDate: string | null;
+  effectiveBlockEndDate: string | null;
+  effectiveGroupNumber: number | null;
+  effectiveGroupLabel: string | null;
+  effectiveQuestionSetIndex: number | null;
+  effectiveQuestionSetNumber: number | null;
+  createdAt: string | null;
+  description: string;
 };
 
 const questionSelectFields = `
@@ -145,6 +168,26 @@ function summarizeQuestion(question: StoredQuestion): DailySetQuestionSummary {
   };
 }
 
+function formatQuestionSliceLabel(sequenceNumbers: number[]) {
+  if (sequenceNumbers.length === 0) {
+    return "Not enough active questions";
+  }
+
+  if (sequenceNumbers.length === 1) {
+    return `#${sequenceNumbers[0]}`;
+  }
+
+  return `#${sequenceNumbers[0]} to #${sequenceNumbers[sequenceNumbers.length - 1]}`;
+}
+
+function mapClinicRotationResetRow(row: ClinicRotationResetRow): ClinicRotationReset {
+  return {
+    effectiveBlockIndex: row.effective_block_index,
+    questionSetIndex: row.question_set_index,
+    createdAt: row.created_at
+  };
+}
+
 function serializeReview(question: StoredQuestion, selectedOptionIndex: number): QuestionReview {
   return {
     ...serializeActiveQuestion(question),
@@ -177,8 +220,84 @@ function buildCompletedReviews(session: SessionState, questions: StoredQuestion[
     .filter((review): review is QuestionReview => Boolean(review));
 }
 
-function buildAnalyticsPayload(setDate: string, payload?: unknown) {
-  const clinic = getClinicContextForDate(setDate);
+async function getClinicRotationResets(executor?: DbExecutor) {
+  const db = executor ?? (await getDb());
+  const rows = await queryAll<ClinicRotationResetRow>(
+    db,
+    `
+      SELECT id, effective_block_index, question_set_index, created_at
+      FROM clinic_rotation_resets
+      ORDER BY effective_block_index ASC, created_at ASC, id ASC
+    `
+  );
+
+  return rows.map(mapClinicRotationResetRow);
+}
+
+async function getResolvedClinicContextForDate(
+  dateKey: string,
+  executor?: DbExecutor,
+  rotationResets?: ClinicRotationReset[]
+) {
+  const resets = rotationResets ?? (await getClinicRotationResets(executor));
+  return getClinicContextForDate(dateKey, resets);
+}
+
+function buildRotationAnchorForDate(dateKey: string, rotationResets: ClinicRotationReset[]): ClinicRotationAnchor {
+  const clinic = getClinicContextForDate(dateKey, rotationResets);
+
+  if (!clinic.scheduleStarted || clinic.clinicBlockIndex === null) {
+    return {
+      source: "default",
+      effectiveBlockIndex: null,
+      effectiveBlockStartDate: null,
+      effectiveBlockEndDate: null,
+      effectiveGroupNumber: null,
+      effectiveGroupLabel: null,
+      effectiveQuestionSetIndex: null,
+      effectiveQuestionSetNumber: null,
+      createdAt: null,
+      description: `Clinic rotation begins on ${getClinicRotationStartDate()}.`
+    };
+  }
+
+  const latestApplicableReset =
+    rotationResets
+      .filter((reset) => reset.effectiveBlockIndex <= clinic.clinicBlockIndex!)
+      .sort((left, right) => right.effectiveBlockIndex - left.effectiveBlockIndex)[0] ?? null;
+
+  const anchorBlock = getClinicBlockInfo(latestApplicableReset?.effectiveBlockIndex ?? 0, rotationResets);
+
+  if (!latestApplicableReset) {
+    return {
+      source: "default",
+      effectiveBlockIndex: anchorBlock.clinicBlockIndex,
+      effectiveBlockStartDate: anchorBlock.blockStartDate,
+      effectiveBlockEndDate: anchorBlock.blockEndDate,
+      effectiveGroupNumber: anchorBlock.clinicGroupNumber,
+      effectiveGroupLabel: anchorBlock.clinicGroupLabel,
+      effectiveQuestionSetIndex: anchorBlock.questionSetIndex,
+      effectiveQuestionSetNumber: anchorBlock.questionSetNumber,
+      createdAt: null,
+      description: `The curriculum is following the original clinic anchor that began with ${anchorBlock.clinicGroupLabel} on ${anchorBlock.blockStartDate}.`
+    };
+  }
+
+  return {
+    source: "admin_reset",
+    effectiveBlockIndex: anchorBlock.clinicBlockIndex,
+    effectiveBlockStartDate: anchorBlock.blockStartDate,
+    effectiveBlockEndDate: anchorBlock.blockEndDate,
+    effectiveGroupNumber: anchorBlock.clinicGroupNumber,
+    effectiveGroupLabel: anchorBlock.clinicGroupLabel,
+    effectiveQuestionSetIndex: latestApplicableReset.questionSetIndex,
+    effectiveQuestionSetNumber: latestApplicableReset.questionSetIndex + 1,
+    createdAt: latestApplicableReset.createdAt ?? null,
+    description: `An admin restart anchored the current curriculum to ${anchorBlock.clinicGroupLabel}'s block starting ${anchorBlock.blockStartDate}, while the clinic calendar kept running normally.`
+  };
+}
+
+function buildAnalyticsPayload(clinic: Awaited<ReturnType<typeof getResolvedClinicContextForDate>>, payload?: unknown) {
   const clinicPayload = clinic.scheduleStarted
     ? {
         clinicGroupNumber: clinic.clinicGroupNumber,
@@ -211,6 +330,7 @@ async function recordEvent(
   executor?: DbExecutor
 ) {
   const db = executor ?? (await getDb());
+  const clinic = await getResolvedClinicContextForDate(setDate, db);
 
   await executeStatement(
     db,
@@ -223,7 +343,7 @@ async function recordEvent(
       setDate,
       sessionId ?? null,
       questionId ?? null,
-      JSON.stringify(buildAnalyticsPayload(setDate, payload)),
+      JSON.stringify(buildAnalyticsPayload(clinic, payload)),
       new Date().toISOString()
     ]
   );
@@ -329,6 +449,27 @@ async function getActiveQuestionsOrdered(executor?: DbExecutor) {
   return rows.map((row) => parseStoredQuestion(row));
 }
 
+async function buildClinicScheduleRows(
+  currentBlockIndex: number,
+  activeQuestions: StoredQuestion[],
+  rotationResets: ClinicRotationReset[]
+) {
+  return Array.from({ length: 8 }, (_, offset) => {
+    const block = getClinicBlockInfo(currentBlockIndex + offset, rotationResets);
+    const sharedBlock = selectSharedQuestionBlock(activeQuestions, block.questionSetIndex);
+    const sharedSequenceNumbers = sharedBlock.map((question) => question.sequenceNumber);
+    const dayOneSequenceNumbers = sharedBlock.slice(0, 3).map((question) => question.sequenceNumber);
+    const dayTenSequenceNumbers = sharedBlock.slice(-3).map((question) => question.sequenceNumber);
+
+    return {
+      ...block,
+      sharedSequenceLabel: formatQuestionSliceLabel(sharedSequenceNumbers),
+      dayOneLabel: formatQuestionSliceLabel(dayOneSequenceNumbers),
+      dayTenLabel: formatQuestionSliceLabel(dayTenSequenceNumbers)
+    };
+  });
+}
+
 async function getPreviousDailySet(dateKey: string, executor?: DbExecutor) {
   const db = executor ?? (await getDb());
   return (
@@ -355,6 +496,20 @@ async function getDailySetsContainingQuestion(questionId: number, executor?: DbE
   );
 }
 
+async function getDailySetsOnOrAfter(dateKey: string, executor?: DbExecutor) {
+  const db = executor ?? (await getDb());
+  return queryAll<DailySetRow>(
+    db,
+    `
+      SELECT id, set_date
+      FROM daily_sets
+      WHERE set_date >= ?
+      ORDER BY set_date ASC
+    `,
+    [dateKey]
+  );
+}
+
 async function getSetQuestionsById(dailySetId: number, executor?: DbExecutor) {
   const db = executor ?? (await getDb());
   const rows = await queryAll<QuestionRecord>(
@@ -374,13 +529,22 @@ async function getSetQuestionsById(dailySetId: number, executor?: DbExecutor) {
   return rows.map((row) => parseStoredQuestion(row));
 }
 
-async function getExpectedQuestionsForDate(dateKey: string, executor?: DbExecutor) {
+async function getExpectedQuestionsForDate(
+  dateKey: string,
+  executor?: DbExecutor,
+  rotationResets?: ClinicRotationReset[]
+) {
   const activeQuestions = await getActiveQuestionsOrdered(executor);
-  return selectClinicQuestionsForDate(activeQuestions, dateKey);
+  const resets = rotationResets ?? (await getClinicRotationResets(executor));
+  return selectClinicQuestionsForDate(activeQuestions, dateKey, resets);
 }
 
-async function getNextQuestionsForRotation(dateKey: string, executor?: DbExecutor) {
-  return getExpectedQuestionsForDate(dateKey, executor);
+async function getNextQuestionsForRotation(
+  dateKey: string,
+  executor?: DbExecutor,
+  rotationResets?: ClinicRotationReset[]
+) {
+  return getExpectedQuestionsForDate(dateKey, executor, rotationResets);
 }
 
 async function createDailySet(executor: DbExecutor, dateKey: string) {
@@ -475,10 +639,10 @@ async function reconcileSessionsForSet(executor: DbExecutor, dailySetId: number,
   }
 }
 
-async function repairDailySet(setDate: string, executor?: DbExecutor) {
+async function repairDailySet(setDate: string, executor?: DbExecutor, rotationResets?: ClinicRotationReset[]) {
   if (!executor) {
     await withWriteTransaction(async (transaction) => {
-      await repairDailySet(setDate, transaction);
+      await repairDailySet(setDate, transaction, rotationResets);
     });
     return;
   }
@@ -489,19 +653,19 @@ async function repairDailySet(setDate: string, executor?: DbExecutor) {
     return;
   }
 
-  const expectedQuestions = await getExpectedQuestionsForDate(setDate, executor);
+  const expectedQuestions = await getExpectedQuestionsForDate(setDate, executor, rotationResets);
   await replaceDailySetQuestions(executor, dailySet.id, expectedQuestions);
   await reconcileSessionsForSet(executor, dailySet.id, setDate);
 }
 
-async function ensureDailySet(dateKey: string) {
+async function ensureDailySet(dateKey: string, rotationResets?: ClinicRotationReset[]) {
   const existing = await getDailySet(dateKey);
 
   if (existing) {
     return existing;
   }
 
-  const nextQuestions = await getNextQuestionsForRotation(dateKey);
+  const nextQuestions = await getNextQuestionsForRotation(dateKey, undefined, rotationResets);
 
   if (nextQuestions.length < 3) {
     return null;
@@ -577,7 +741,8 @@ async function touchSession(sessionId: string, dateKey: string) {
 
 async function buildState(sessionId: string, trackVisit = false, isAdminVisit = false): Promise<AppStateResponse> {
   const availability = getTodayAvailability();
-  const clinic = getClinicContextForDate(availability.dateKey);
+  const rotationResets = await getClinicRotationResets();
+  const clinic = getClinicContextForDate(availability.dateKey, rotationResets);
 
   if (trackVisit && !isAdminVisit) {
     await recordEvent("visit", availability.dateKey, sessionId, undefined, {
@@ -636,7 +801,7 @@ async function buildState(sessionId: string, trackVisit = false, isAdminVisit = 
     };
   }
 
-  const dailySet = await ensureDailySet(availability.dateKey);
+  const dailySet = await ensureDailySet(availability.dateKey, rotationResets);
 
   if (!dailySet) {
     return {
@@ -1075,9 +1240,19 @@ export async function getQuickFacts() {
 
 export async function getTodayDailySetAdminState() {
   const availability = getTodayAvailability();
-  const clinic = getClinicContextForDate(availability.dateKey);
+  const rotationResets = await getClinicRotationResets();
+  const clinic = getClinicContextForDate(availability.dateKey, rotationResets);
+  const activeQuestions = await getActiveQuestionsOrdered();
   const currentQuestions = (await getDailySet(availability.dateKey)) ? await getQuestionsForSet(availability.dateKey) : [];
-  const suggestedQuestions = await getExpectedQuestionsForDate(availability.dateKey);
+  const suggestedQuestions = await getExpectedQuestionsForDate(availability.dateKey, undefined, rotationResets);
+  const restartPreviewQuestions =
+    clinic.scheduleStarted && clinic.clinicBlockIndex !== null
+      ? selectClinicQuestionsForDate(activeQuestions, availability.dateKey, [
+          { effectiveBlockIndex: clinic.clinicBlockIndex, questionSetIndex: 0 }
+        ])
+      : [];
+  const clinicScheduleRows = await buildClinicScheduleRows(clinic.clinicBlockIndex ?? 0, activeQuestions, rotationResets);
+  const rotationAnchor = buildRotationAnchorForDate(availability.dateKey, rotationResets);
   const db = await getDb();
   const startedSessionCountRow = await queryOne<{ value: number }>(
     db,
@@ -1095,13 +1270,18 @@ export async function getTodayDailySetAdminState() {
     currentQuestionIds: currentQuestions.map((question) => question.id),
     suggestedQuestions: suggestedQuestions.map(summarizeQuestion),
     suggestedQuestionIds: suggestedQuestions.map((question) => question.id),
+    restartPreviewQuestions: restartPreviewQuestions.map(summarizeQuestion),
+    restartPreviewQuestionIds: restartPreviewQuestions.map((question) => question.id),
+    canRestartFromBeginning: clinic.scheduleStarted && activeQuestions.length >= QUESTIONS_PER_SHARED_BLOCK,
+    rotationAnchor,
+    clinicScheduleRows,
     startedSessionCount: Number(startedSessionCountRow?.value ?? 0)
   };
 }
 
 export async function overrideTodayDailySet(questionIds: number[]) {
   const availability = getTodayAvailability();
-  const clinic = getClinicContextForDate(availability.dateKey);
+  const clinic = await getResolvedClinicContextForDate(availability.dateKey);
 
   if (!clinic.scheduleStarted) {
     throw new Error(`Clinic rotation begins on ${getClinicRotationStartDate()}, so today's set cannot be overridden yet.`);
@@ -1139,6 +1319,52 @@ export async function overrideTodayDailySet(questionIds: number[]) {
 
   await recordEvent("admin_daily_set_override", availability.dateKey, undefined, undefined, {
     questionIds: uniqueQuestionIds
+  });
+
+  return getTodayDailySetAdminState();
+}
+
+export async function restartClinicRotationFromBeginning() {
+  const availability = getTodayAvailability();
+  const rotationResets = await getClinicRotationResets();
+  const clinic = getClinicContextForDate(availability.dateKey, rotationResets);
+
+  if (!clinic.scheduleStarted || clinic.clinicBlockIndex === null || clinic.blockStartDate === null) {
+    throw new Error(`Clinic rotation begins on ${getClinicRotationStartDate()}, so the curriculum cannot be restarted yet.`);
+  }
+
+  const activeQuestions = await getActiveQuestionsOrdered();
+
+  if (activeQuestions.length < QUESTIONS_PER_SHARED_BLOCK) {
+    throw new Error(
+      `At least ${QUESTIONS_PER_SHARED_BLOCK} active questions are required before the curriculum can restart from the beginning.`
+    );
+  }
+
+  await withWriteTransaction(async (transaction) => {
+    await executeStatement(
+      transaction,
+      `
+        INSERT INTO clinic_rotation_resets (effective_block_index, question_set_index, created_at)
+        VALUES (?, ?, ?)
+      `,
+      [clinic.clinicBlockIndex, 0, new Date().toISOString()]
+    );
+
+    await executeStatement(transaction, "DELETE FROM session_answers WHERE set_date >= ?", [availability.dateKey]);
+    await executeStatement(transaction, "DELETE FROM daily_sessions WHERE set_date >= ?", [availability.dateKey]);
+
+    const affectedSets = await getDailySetsOnOrAfter(availability.dateKey, transaction);
+    const updatedResets = await getClinicRotationResets(transaction);
+
+    for (const setRow of affectedSets) {
+      await repairDailySet(setRow.set_date, transaction, updatedResets);
+    }
+  });
+
+  await recordEvent("admin_clinic_rotation_restart", availability.dateKey, undefined, undefined, {
+    effectiveBlockIndex: clinic.clinicBlockIndex,
+    effectiveBlockStartDate: clinic.blockStartDate
   });
 
   return getTodayDailySetAdminState();

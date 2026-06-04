@@ -186,10 +186,18 @@ async function initializeDatabase(client: Client) {
       updated_at TEXT
     );
 
+    CREATE TABLE IF NOT EXISTS clinic_rotation_resets (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      effective_block_index INTEGER NOT NULL,
+      question_set_index INTEGER NOT NULL,
+      created_at TEXT NOT NULL
+    );
+
     CREATE INDEX IF NOT EXISTS idx_question_pool_active_sequence ON question_pool(is_active, sequence_number);
     CREATE INDEX IF NOT EXISTS idx_daily_set_questions_question_id ON daily_set_questions(question_id);
     CREATE INDEX IF NOT EXISTS idx_session_answers_question_id ON session_answers(question_id);
     CREATE INDEX IF NOT EXISTS idx_analytics_events_type_date ON analytics_events(event_type, set_date);
+    CREATE INDEX IF NOT EXISTS idx_clinic_rotation_resets_block ON clinic_rotation_resets(effective_block_index, created_at);
   `);
 
   const columns = await queryAll<{ name: string }>(client, "PRAGMA table_info(question_pool)");

@@ -6,6 +6,7 @@ const CLINIC_BLOCK_WEEKDAYS = 10;
 const QUESTIONS_PER_CLINIC_DAY = 3;
 const QUESTIONS_PER_SHARED_BLOCK = CLINIC_BLOCK_WEEKDAYS * QUESTIONS_PER_CLINIC_DAY;
 const CLINIC_GROUP_SEQUENCE = [2, 3, 4, 1] as const;
+const CLINIC_GROUP_COUNT = CLINIC_GROUP_SEQUENCE.length;
 
 export type ClinicBlockInfo = {
   clinicBlockIndex: number;
@@ -18,6 +19,12 @@ export type ClinicBlockInfo = {
   totalWeekdays: number;
   questionsPerDay: number;
   questionsPerBlock: number;
+};
+
+export type ClinicRotationReset = {
+  effectiveBlockIndex: number;
+  questionSetIndex: number;
+  createdAt?: string | null;
 };
 
 function parseDateKey(dateKey: string) {
@@ -88,13 +95,33 @@ export function getClinicRotationStartDate() {
   return ROTATION_START_DATE;
 }
 
-export function getClinicContextForDate(dateKey: string): ClinicContext {
+export function getDefaultQuestionSetIndexForBlock(clinicBlockIndex: number) {
+  return Math.floor(clinicBlockIndex / CLINIC_GROUP_COUNT);
+}
+
+export function resolveQuestionSetIndexForBlock(
+  clinicBlockIndex: number,
+  rotationResets: ClinicRotationReset[] = []
+) {
+  const applicableReset = rotationResets
+    .filter((reset) => reset.effectiveBlockIndex <= clinicBlockIndex)
+    .sort((left, right) => right.effectiveBlockIndex - left.effectiveBlockIndex)[0];
+
+  if (!applicableReset) {
+    return getDefaultQuestionSetIndexForBlock(clinicBlockIndex);
+  }
+
+  return applicableReset.questionSetIndex + Math.floor((clinicBlockIndex - applicableReset.effectiveBlockIndex) / CLINIC_GROUP_COUNT);
+}
+
+export function getClinicContextForDate(dateKey: string, rotationResets: ClinicRotationReset[] = []): ClinicContext {
   if (differenceInDays(dateKey, ROTATION_START_DATE) < 0) {
     return buildInactiveContext();
   }
 
   const daysSinceStart = differenceInDays(dateKey, ROTATION_START_DATE);
   const clinicBlockIndex = Math.floor(daysSinceStart / CLINIC_BLOCK_DAYS);
+  const questionSetIndex = resolveQuestionSetIndexForBlock(clinicBlockIndex, rotationResets);
   const clinicGroupNumber = CLINIC_GROUP_SEQUENCE[clinicBlockIndex % CLINIC_GROUP_SEQUENCE.length];
   const blockStartDate = addDays(ROTATION_START_DATE, clinicBlockIndex * CLINIC_BLOCK_DAYS);
   const blockEndDate = addDays(blockStartDate, CLINIC_BLOCK_DAYS - 1);
@@ -105,8 +132,8 @@ export function getClinicContextForDate(dateKey: string): ClinicContext {
     clinicGroupNumber,
     clinicGroupLabel: `Group ${clinicGroupNumber}`,
     clinicBlockIndex,
-    questionSetIndex: Math.floor(clinicBlockIndex / CLINIC_GROUP_SEQUENCE.length),
-    questionSetNumber: Math.floor(clinicBlockIndex / CLINIC_GROUP_SEQUENCE.length) + 1,
+    questionSetIndex,
+    questionSetNumber: questionSetIndex + 1,
     blockStartDate,
     blockEndDate,
     weekdayIndex: weekdayPosition === null ? null : weekdayPosition - 1,
@@ -117,16 +144,17 @@ export function getClinicContextForDate(dateKey: string): ClinicContext {
   };
 }
 
-export function getClinicBlockInfo(blockIndex: number): ClinicBlockInfo {
+export function getClinicBlockInfo(blockIndex: number, rotationResets: ClinicRotationReset[] = []): ClinicBlockInfo {
   const clinicGroupNumber = CLINIC_GROUP_SEQUENCE[blockIndex % CLINIC_GROUP_SEQUENCE.length];
   const blockStartDate = addDays(ROTATION_START_DATE, blockIndex * CLINIC_BLOCK_DAYS);
+  const questionSetIndex = resolveQuestionSetIndexForBlock(blockIndex, rotationResets);
 
   return {
     clinicBlockIndex: blockIndex,
     clinicGroupNumber,
     clinicGroupLabel: `Group ${clinicGroupNumber}`,
-    questionSetIndex: Math.floor(blockIndex / CLINIC_GROUP_SEQUENCE.length),
-    questionSetNumber: Math.floor(blockIndex / CLINIC_GROUP_SEQUENCE.length) + 1,
+    questionSetIndex,
+    questionSetNumber: questionSetIndex + 1,
     blockStartDate,
     blockEndDate: addDays(blockStartDate, CLINIC_BLOCK_DAYS - 1),
     totalWeekdays: CLINIC_BLOCK_WEEKDAYS,
@@ -148,8 +176,8 @@ export function selectSharedQuestionBlock<T>(questions: T[], questionSetIndex: n
   );
 }
 
-export function selectClinicQuestionsForDate<T>(questions: T[], dateKey: string) {
-  const clinic = getClinicContextForDate(dateKey);
+export function selectClinicQuestionsForDate<T>(questions: T[], dateKey: string, rotationResets: ClinicRotationReset[] = []) {
+  const clinic = getClinicContextForDate(dateKey, rotationResets);
 
   if (!clinic.scheduleStarted || clinic.weekdayIndex === null || questions.length < QUESTIONS_PER_SHARED_BLOCK) {
     return [];

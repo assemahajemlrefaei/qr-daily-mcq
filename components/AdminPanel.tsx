@@ -2,7 +2,7 @@
 
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 
-import { getClinicBlockInfo, getClinicRotationStartDate, selectSharedQuestionBlock } from "@/lib/clinic-rotation";
+import { getClinicRotationStartDate } from "@/lib/clinic-rotation";
 import { parseFormattedQuestion } from "@/lib/question-parser";
 import type { AdminQuestion, ClinicContext, QuickFact } from "@/lib/types";
 
@@ -81,6 +81,40 @@ type DailySetResponse = {
     prompt: string;
   }>;
   suggestedQuestionIds: number[];
+  restartPreviewQuestions: Array<{
+    id: number;
+    sequenceNumber: number;
+    prompt: string;
+  }>;
+  restartPreviewQuestionIds: number[];
+  canRestartFromBeginning: boolean;
+  rotationAnchor: {
+    source: "default" | "admin_reset";
+    effectiveBlockIndex: number | null;
+    effectiveBlockStartDate: string | null;
+    effectiveBlockEndDate: string | null;
+    effectiveGroupNumber: number | null;
+    effectiveGroupLabel: string | null;
+    effectiveQuestionSetIndex: number | null;
+    effectiveQuestionSetNumber: number | null;
+    createdAt: string | null;
+    description: string;
+  };
+  clinicScheduleRows: Array<{
+    clinicBlockIndex: number;
+    clinicGroupNumber: number;
+    clinicGroupLabel: string;
+    questionSetIndex: number;
+    questionSetNumber: number;
+    blockStartDate: string;
+    blockEndDate: string;
+    totalWeekdays: number;
+    questionsPerDay: number;
+    questionsPerBlock: number;
+    sharedSequenceLabel: string;
+    dayOneLabel: string;
+    dayTenLabel: string;
+  }>;
   startedSessionCount: number;
   error?: string;
 };
@@ -156,18 +190,6 @@ function formatPercent(value: number | null) {
   }
 
   return `${Math.round(value * 100)}%`;
-}
-
-function formatQuestionSliceLabel(sequenceNumbers: number[]) {
-  if (sequenceNumbers.length === 0) {
-    return "Not enough active questions";
-  }
-
-  if (sequenceNumbers.length === 1) {
-    return `#${sequenceNumbers[0]}`;
-  }
-
-  return `#${sequenceNumbers[0]} to #${sequenceNumbers[sequenceNumbers.length - 1]}`;
 }
 
 function emptyDraft(): QuestionDraft {
@@ -799,6 +821,63 @@ export function AdminPanel({ initialAuthorized }: { initialAuthorized: boolean }
     await saveTodaySet(dailySet.suggestedQuestionIds, "Today's clinic-day set reset to the automatic clinic slice.");
   }
 
+  async function handleRestartFromBeginning() {
+    if (!dailySet?.clinic.scheduleStarted) {
+      setDailySetError("The clinic rotation has not started yet.");
+      return;
+    }
+
+    if (!dailySet.canRestartFromBeginning) {
+      setDailySetError("At least 30 active questions are required before the clinic curriculum can restart from the beginning.");
+      return;
+    }
+
+    const resetImpact =
+      dailySet.startedSessionCount > 0
+        ? ` This will reset ${dailySet.startedSessionCount} started learner session${dailySet.startedSessionCount === 1 ? "" : "s"} for ${dailySet.dateKey}.`
+        : "";
+    const previewNumbers = dailySet.restartPreviewQuestions.map((question) => `#${question.sequenceNumber}`).join(", ");
+    const dayContext = dailySet.clinic.weekdayPosition
+      ? `The clinic calendar stays on day ${dailySet.clinic.weekdayPosition}/${dailySet.clinic.totalWeekdays}`
+      : "The clinic calendar stays on the current block timing";
+    const confirmMessage =
+      `Restart the clinic curriculum from the beginning for the current ${dailySet.clinic.clinicGroupLabel} block? ${dayContext}, so the automatic slice will become ${previewNumbers || "the matching day slice from the restarted block"}.${resetImpact}`;
+
+    if (!window.confirm(confirmMessage)) {
+      return;
+    }
+
+    setBusyAction("restart-curriculum");
+    setDailySetError("");
+    setDailySetMessage("");
+
+    try {
+      const response = await fetch("/api/admin/daily-set", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "restart-from-beginning" })
+      });
+      const data = (await response.json()) as DailySetResponse;
+
+      if (!response.ok) {
+        throw new Error(data.error ?? "Unable to restart the clinic curriculum.");
+      }
+
+      setDailySet(data);
+      setTodayQuestionIds(data.currentQuestionIds.length === 3 ? data.currentQuestionIds : data.suggestedQuestionIds);
+      setDailySetMessage(
+        data.clinic.weekdayPosition
+          ? `Clinic curriculum restarted from the beginning for the current block. ${data.clinic.clinicGroupLabel} stays on clinic day ${data.clinic.weekdayPosition}/${data.clinic.totalWeekdays}.`
+          : `Clinic curriculum restarted from the beginning for the current ${data.clinic.clinicGroupLabel} block without changing the calendar timing.`
+      );
+      await refreshAdminData();
+    } catch (error) {
+      setDailySetError(error instanceof Error ? error.message : "Unable to restart the clinic curriculum.");
+    } finally {
+      setBusyAction("");
+    }
+  }
+
   async function handleCreateQuestion(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setBusyAction("create");
@@ -1118,25 +1197,7 @@ export function AdminPanel({ initialAuthorized }: { initialAuthorized: boolean }
     () => questions.filter((question) => question.isActive).sort((left, right) => left.sequenceNumber - right.sequenceNumber),
     [questions]
   );
-
-  const clinicScheduleRows = useMemo(() => {
-    const currentBlockIndex = dailySet?.clinic.clinicBlockIndex ?? 0;
-
-    return Array.from({ length: 8 }, (_, offset) => {
-      const block = getClinicBlockInfo(currentBlockIndex + offset);
-      const sharedBlock = selectSharedQuestionBlock(activeQuestions, block.questionSetIndex);
-      const sharedSequenceNumbers = sharedBlock.map((question) => question.sequenceNumber);
-      const dayOneSequenceNumbers = sharedBlock.slice(0, 3).map((question) => question.sequenceNumber);
-      const lastDaySequenceNumbers = sharedBlock.slice(-3).map((question) => question.sequenceNumber);
-
-      return {
-        ...block,
-        sharedSequenceLabel: formatQuestionSliceLabel(sharedSequenceNumbers),
-        dayOneLabel: formatQuestionSliceLabel(dayOneSequenceNumbers),
-        dayTenLabel: formatQuestionSliceLabel(lastDaySequenceNumbers)
-      };
-    });
-  }, [activeQuestions, dailySet?.clinic.clinicBlockIndex]);
+  const clinicScheduleRows = dailySet?.clinicScheduleRows ?? [];
 
   return (
     <main className="page-shell admin-shell">
@@ -1235,6 +1296,7 @@ export function AdminPanel({ initialAuthorized }: { initialAuthorized: boolean }
                 <span className="meta-pill">
                   {dailySet?.startedSessionCount ?? 0} started session{dailySet?.startedSessionCount === 1 ? "" : "s"}
                 </span>
+                {dailySet?.rotationAnchor.source === "admin_reset" ? <span className="meta-pill">Curriculum restart active</span> : null}
               </div>
 
               <div className="admin-grid">
@@ -1279,6 +1341,67 @@ export function AdminPanel({ initialAuthorized }: { initialAuthorized: boolean }
                     </p>
                   )}
                 </article>
+
+                <article className="status-panel">
+                  <strong>Curriculum restart control</strong>
+                  <p className="muted-text">{dailySet?.rotationAnchor.description}</p>
+                  {dailySet?.rotationAnchor.effectiveGroupLabel && dailySet?.rotationAnchor.effectiveBlockStartDate ? (
+                    <div className="daily-set-list">
+                      <div className="daily-set-item">
+                        <span className="meta-pill">
+                          {dailySet.rotationAnchor.source === "admin_reset" ? "Restart anchor" : "Original anchor"}
+                        </span>
+                        <p>
+                          {dailySet.rotationAnchor.effectiveGroupLabel} block: {dailySet.rotationAnchor.effectiveBlockStartDate} to{" "}
+                          {dailySet.rotationAnchor.effectiveBlockEndDate}
+                        </p>
+                      </div>
+                    </div>
+                  ) : null}
+                  <p className="muted-text">
+                    Restarting does not change the clinic calendar. It keeps the active group and clinic block timing
+                    exactly where they are, but restarts the 30-question curriculum from question #1 for this clinic block
+                    onward.
+                  </p>
+                  <p className="muted-text">
+                    Past clinic dates stay in the history as-is. The restart realigns today and the upcoming clinic dates so
+                    the automatic slice matches the correct clinic day inside the restarted 30-question set.
+                  </p>
+                  {dailySet?.restartPreviewQuestions.length ? (
+                    <>
+                      <p className="muted-text">
+                        If you restart now, today's automatic slice will be:
+                      </p>
+                      <div className="daily-set-list">
+                        {dailySet.restartPreviewQuestions.map((question) => (
+                          <div key={`restart-preview-${question.id}`} className="daily-set-item">
+                            <span className="meta-pill">#{question.sequenceNumber}</span>
+                            <p>{question.prompt}</p>
+                          </div>
+                        ))}
+                      </div>
+                    </>
+                  ) : (
+                    <p className="muted-text">
+                      A full restart preview appears once at least 30 active questions are available in the pool.
+                    </p>
+                  )}
+                  <div className="hero-actions">
+                    <button
+                      className="secondary-button danger-button"
+                      onClick={handleRestartFromBeginning}
+                      disabled={
+                        busyAction === "restart-curriculum" ||
+                        !dailySet?.canRestartFromBeginning ||
+                        dailySet?.clinic.scheduleStarted === false
+                      }
+                    >
+                      {busyAction === "restart-curriculum"
+                        ? "Restarting..."
+                        : "Restart curriculum from beginning for this clinic block"}
+                    </button>
+                  </div>
+                </article>
               </div>
 
               <div className="question-bank-grid daily-set-picker">
@@ -1311,6 +1434,7 @@ export function AdminPanel({ initialAuthorized }: { initialAuthorized: boolean }
                   onClick={handleSaveTodaySet}
                   disabled={
                     busyAction === "save-daily-set" ||
+                    busyAction === "restart-curriculum" ||
                     todayQuestionIds.length !== 3 ||
                     Boolean(dailySet?.isWeekend) ||
                     dailySet?.clinic.scheduleStarted === false
@@ -1323,6 +1447,7 @@ export function AdminPanel({ initialAuthorized }: { initialAuthorized: boolean }
                   onClick={handleUseAutomaticTodaySet}
                   disabled={
                     busyAction === "save-daily-set" ||
+                    busyAction === "restart-curriculum" ||
                     Boolean(dailySet?.isWeekend) ||
                     dailySet?.clinic.scheduleStarted === false ||
                     (dailySet?.suggestedQuestionIds.length ?? 0) !== 3
@@ -1379,8 +1504,14 @@ export function AdminPanel({ initialAuthorized }: { initialAuthorized: boolean }
               <div className="hero-actions">
                 {dailySet?.clinic.clinicGroupLabel ? <span className="meta-pill">Active: {dailySet.clinic.clinicGroupLabel}</span> : null}
                 {dailySet?.clinic.blockEndDate ? <span className="meta-pill">Switches after {dailySet.clinic.blockEndDate}</span> : null}
+                {dailySet?.rotationAnchor.effectiveGroupLabel ? (
+                  <span className="meta-pill">
+                    Anchor: {dailySet.rotationAnchor.effectiveGroupLabel} {dailySet.rotationAnchor.effectiveBlockStartDate}
+                  </span>
+                ) : null}
                 <span className="meta-pill">{activeQuestions.length} active questions in pool</span>
               </div>
+              {dailySet?.rotationAnchor.description ? <p className="muted-text">{dailySet.rotationAnchor.description}</p> : null}
 
               <div className="table-wrap">
                 <table>
